@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,14 +10,93 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
+var realStartDocker = startDocker
+
+// TestMain cuts the whole suite off from the machine it runs on: no docker,
+// no outside requests, and no goroutines that outlive the test that started
+// them. Everything here holds even for a test that skips setupTest.
+func TestMain(m *testing.M) {
+	startDocker = func(context.Context, []string, io.Writer, io.Writer, ...string) (func() error, error) {
+		return nil, errors.New("docker is disabled in tests; use stubDocker")
+	}
+	bedrockLinksURL = "http://127.0.0.1:1" // nothing listens here
+	tsAuthKey, tsOAuthID, tsOAuthSecret = "", "", ""
+	background = func(f func()) { f() }
+	gameruleRetryDelay = 0
+	os.Exit(m.Run())
+}
+
+// fakeDocker stands in for the docker CLI, recording every command.
+type fakeDocker struct {
+	mu    sync.Mutex
+	calls []string   // arguments joined with spaces
+	envs  [][]string // extraEnv of the matching call
+}
+
+// stubDocker replaces docker until the test ends. reply maps a command to its
+// output and exit error; exec.ErrNotFound means docker couldn't be launched.
+func stubDocker(t *testing.T, reply func(cmd string) (string, error)) *fakeDocker {
+	t.Helper()
+	d := &fakeDocker{}
+	orig := startDocker
+	t.Cleanup(func() { startDocker = orig })
+	startDocker = func(_ context.Context, env []string, stdout, _ io.Writer, args ...string) (func() error, error) {
+		cmd := strings.Join(args, " ")
+		d.mu.Lock()
+		d.calls, d.envs = append(d.calls, cmd), append(d.envs, env)
+		d.mu.Unlock()
+		out, err := reply(cmd)
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, err
+		}
+		// Written from wait, not here: the console reads from an unbuffered
+		// pipe that has no reader until the command has started.
+		return func() error {
+			if stdout != nil {
+				io.WriteString(stdout, out)
+			}
+			return err
+		}, nil
+	}
+	return d
+}
+
+// noContainers is docker with nothing created: lookups fail, the rest works.
+func noContainers(cmd string) (string, error) {
+	verb, _, _ := strings.Cut(cmd, " ")
+	if slices.Contains([]string{"inspect", "logs", "exec"}, verb) {
+		return "", errors.New("exit status 1")
+	}
+	return "", nil
+}
+
+// healthyWorlds is docker with every world up, joinable and on the tailnet.
+func healthyWorlds(cmd string) (string, error) {
+	switch {
+	case strings.HasPrefix(cmd, "inspect -f {{.State.Status}}|{{.RestartCount}}"):
+		return "running|0|2026-01-01T00:00:00Z\n", nil
+	case strings.HasPrefix(cmd, "inspect -f"):
+		return "running|2026-01-01T00:00:00Z\n", nil
+	case strings.HasPrefix(cmd, "logs"):
+		return "Version: 1.26.45.01\nServer started.\n", nil
+	case strings.Contains(cmd, "tailscale status"):
+		return `{"BackendState":"Running"}`, nil
+	}
+	return "", nil
+}
+
 func setupTest(t *testing.T) http.Handler {
 	t.Helper()
+	stubDocker(t, noContainers)
 	dir := t.TempDir()
 	dataDir = dir
 	worldsFile = filepath.Join(dir, "worlds.json")
@@ -26,6 +106,15 @@ func setupTest(t *testing.T) http.Handler {
 	orig := requester
 	t.Cleanup(func() { requester = orig })
 	return routes()
+}
+
+func mustLoad(t *testing.T) []world {
+	t.Helper()
+	ws, err := load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	return ws
 }
 
 func as(login string, rl role) {
@@ -66,7 +155,7 @@ func TestRoleEnforcement(t *testing.T) {
 	if c := post(mux, "/new", url.Values{"name": {"kidworld"}}); c != 302 {
 		t.Fatalf("user POST /new = %d, want 302", c)
 	}
-	ws := load()
+	ws := mustLoad(t)
 	if len(ws) != 1 || ws[0].Owner != "kid@example.com" {
 		t.Fatalf("owner not recorded: %+v", ws)
 	}
@@ -106,13 +195,13 @@ func TestRoleEnforcement(t *testing.T) {
 	if c := post(mux, "/clone/kidworld", url.Values{"newname": {"kidworld-2"}}); c != 302 {
 		t.Fatalf("admin POST /clone = %d, want 302", c)
 	}
-	if wd := findWorld(load(), "kidworld-2"); wd == nil || wd.Owner != "ross@example.com" {
+	if wd := findWorld(mustLoad(t), "kidworld-2"); wd == nil || wd.Owner != "ross@example.com" {
 		t.Fatalf("clone owner wrong: %+v", wd)
 	}
 	if c := post(mux, "/delete/kidworld", nil); c != 302 {
 		t.Fatalf("admin POST /delete = %d, want 302", c)
 	}
-	if findWorld(load(), "kidworld") != nil {
+	if findWorld(mustLoad(t), "kidworld") != nil {
 		t.Fatal("world not deleted")
 	}
 }
@@ -219,7 +308,7 @@ func TestTogglesPersist(t *testing.T) {
 		"one_sleep": {"on"}, "no_mob_grief": {"on"}}); c != 302 {
 		t.Fatalf("create = %d", c)
 	}
-	wd := findWorld(load(), "famworld")
+	wd := findWorld(mustLoad(t), "famworld")
 	if wd == nil || !wd.OneSleep || wd.KeepInv || !wd.NoMobGrief || wd.ShowCoords {
 		t.Fatalf("toggles after create: %+v", wd)
 	}
@@ -230,7 +319,7 @@ func TestTogglesPersist(t *testing.T) {
 		"keep_inventory": {"on"}}); c != 302 {
 		t.Fatalf("settings = %d", c)
 	}
-	wd = findWorld(load(), "famworld")
+	wd = findWorld(mustLoad(t), "famworld")
 	if wd == nil || wd.OneSleep || !wd.KeepInv || wd.NoMobGrief || wd.ShowCoords {
 		t.Fatalf("toggles after settings: %+v", wd)
 	}
@@ -547,7 +636,7 @@ func TestWorldDetailLANAddress(t *testing.T) {
 	if strings.Contains(body, "LAN &lt;") {
 		t.Fatalf("HomeAuto world should not show the generic LAN placeholder:\n%s", body)
 	}
-	ws := load()
+	ws := mustLoad(t)
 	if ws[0].IP == "" {
 		t.Fatal("expected an allocated macvlan IP")
 	}
@@ -605,7 +694,7 @@ func TestCSRF(t *testing.T) {
 	if c := post(func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") }); c != 403 {
 		t.Fatalf("cross-origin POST = %d, want 403", c)
 	}
-	if findWorld(load(), "csrfworld") == nil {
+	if findWorld(mustLoad(t), "csrfworld") == nil {
 		t.Fatal("a blocked cross-site request must not have deleted the world")
 	}
 
@@ -654,5 +743,407 @@ func TestAPIWorldsFieldGating(t *testing.T) {
 	}
 	if strings.Contains(authed, `"seed"`) || strings.Contains(authed, "sup3rseed") {
 		t.Fatalf("seed must never be exposed via the API:\n%s", authed)
+	}
+}
+
+// The docker commands ensureSidecar and applyGamerules issue for world "w".
+const (
+	sidecarExists = "inspect ts-w"
+	sidecarState  = "inspect -f {{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}} ts-w"
+	sidecarLogin  = "exec ts-w tailscale status --json --peers=false"
+	worldState    = "inspect -f {{.State.Status}}|{{.State.StartedAt}} mc-w"
+	worldLogs     = "logs --since 2026-01-01T00:00:00Z mc-w"
+)
+
+func composeUpCmd() string {
+	return "compose -p homerealm-worlds -f " + composeFile + " up -d ts-w mc-w"
+}
+
+func wantCalls(t *testing.T, d *fakeDocker, want ...string) {
+	t.Helper()
+	if !slices.Equal(d.calls, want) {
+		t.Fatalf("docker calls:\n  %s\nwant:\n  %s",
+			strings.Join(d.calls, "\n  "), strings.Join(want, "\n  "))
+	}
+}
+
+func TestEnsureSidecar(t *testing.T) {
+	loggedOut := func(cmd string) (string, error) {
+		if cmd == sidecarLogin {
+			return `{"BackendState":"NeedsLogin"}`, nil
+		}
+		return healthyWorlds(cmd)
+	}
+	for _, c := range []struct {
+		name    string
+		reply   func(string) (string, error)
+		authKey string
+		checks  []string
+		heals   bool
+	}{
+		{"missing sidecar is created", noContainers, "", []string{sidecarExists}, true},
+		{"healthy sidecar is left alone", healthyWorlds, "tskey", []string{sidecarExists, sidecarState, sidecarLogin}, false},
+		{"logged-out sidecar is recreated", loggedOut, "tskey", []string{sidecarExists, sidecarState, sidecarLogin}, true},
+		{"logged-out sidecar without a key source is left alone", loggedOut, "", []string{sidecarExists, sidecarState, sidecarLogin}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setupTest(t)
+			if err := save([]world{defaultWorld("w", 19132, "", "survival")}); err != nil {
+				t.Fatal(err)
+			}
+			tsAuthKey = c.authKey
+			t.Cleanup(func() { tsAuthKey = "" })
+			d := stubDocker(t, c.reply)
+
+			if err := ensureSidecar("w"); err != nil {
+				t.Fatal(err)
+			}
+
+			want := c.checks
+			if c.heals {
+				want = append(want, composeUpCmd())
+			}
+			wantCalls(t, d, want...)
+			if _, err := os.Stat(filepath.Join(tsStateRoot, "w")); err != nil {
+				t.Fatalf("sidecar state dir: %v", err)
+			}
+			b, _ := os.ReadFile(composeFile)
+			if got := strings.Contains(string(b), "container_name: ts-w"); got != c.heals {
+				t.Fatalf("compose file defines the sidecar = %v, want %v", got, c.heals)
+			}
+		})
+	}
+}
+
+// A minted key must reach compose through the environment, never the arguments.
+func TestEnsureSidecarMintedKey(t *testing.T) {
+	setupTest(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"access_token":"tok","key":"tskey-minted"}`))
+	}))
+	defer srv.Close()
+	origBase := tsAPIBase
+	t.Cleanup(func() { tsAPIBase, tsOAuthID, tsOAuthSecret = origBase, "", "" })
+	tsAPIBase, tsOAuthID, tsOAuthSecret = srv.URL, "cid", "csecret"
+	d := stubDocker(t, noContainers)
+
+	if err := ensureSidecar("w"); err != nil {
+		t.Fatal(err)
+	}
+
+	wantCalls(t, d, sidecarExists, composeUpCmd())
+	if got := d.envs[1]; !slices.Equal(got, []string{"TS_AUTHKEY=tskey-minted"}) {
+		t.Fatalf("compose extra env = %v", got)
+	}
+}
+
+func TestStartRestart(t *testing.T) {
+	for path, lifecycle := range map[string]string{
+		"/start/w":   "start ts-w mc-w",
+		"/restart/w": "restart mc-w",
+	} {
+		t.Run(path, func(t *testing.T) {
+			mux := setupTest(t)
+			wd := defaultWorld("w", 19132, "", "survival")
+			wd.Owner, wd.KeepInv = "kid@example.com", true
+			if err := save([]world{wd}); err != nil {
+				t.Fatal(err)
+			}
+			d := stubDocker(t, healthyWorlds)
+
+			as("cousin@example.com", roleUser)
+			if c := post(mux, path, nil); c != 403 {
+				t.Fatalf("other user = %d, want 403", c)
+			}
+			wantCalls(t, d) // a refused request must not touch docker
+
+			as("kid@example.com", roleUser)
+			if c := post(mux, path, nil); c != 302 {
+				t.Fatalf("owner = %d, want 302", c)
+			}
+			wantCalls(t, d, sidecarExists, sidecarState, sidecarLogin,
+				lifecycle, worldState, worldLogs,
+				"exec mc-w send-command gamerule playersleepingpercentage 100",
+				"exec mc-w send-command gamerule keepinventory true",
+				"exec mc-w send-command gamerule mobgriefing true",
+				"exec mc-w send-command gamerule showcoordinates false")
+		})
+	}
+}
+
+// If the sidecar can't be written to the compose file, the world is left alone.
+func TestStartRestartFailedRegen(t *testing.T) {
+	for _, path := range []string{"/start/w", "/restart/w"} {
+		t.Run(path, func(t *testing.T) {
+			mux := setupTest(t)
+			as("kid@example.com", roleUser)
+			if err := save([]world{{Name: "w", Owner: "kid@example.com"}}); err != nil {
+				t.Fatal(err)
+			}
+			composeFile = filepath.Join(dataDir, "missing", "docker-compose.yml")
+			d := stubDocker(t, noContainers)
+			if c := post(mux, path, nil); c != 500 {
+				t.Fatalf("got %d, want 500", c)
+			}
+			wantCalls(t, d, sidecarExists)
+		})
+	}
+}
+
+func TestConsoleStream(t *testing.T) {
+	mux := setupTest(t)
+	as("kid@example.com", roleUser)
+	if err := save([]world{{Name: "w", Owner: "kid@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	d := stubDocker(t, func(string) (string, error) { return "one\r\ntwo\n", nil })
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/console/w", nil))
+	if got := rec.Body.String(); rec.Code != 200 || got != "data: one\n\ndata: two\n\n" {
+		t.Fatalf("console = %d %q", rec.Code, got)
+	}
+	wantCalls(t, d, "logs -f --tail 200 mc-w")
+
+	stubDocker(t, func(string) (string, error) { return "", exec.ErrNotFound })
+	if c := get(mux, "/console/w"); c != 502 {
+		t.Fatalf("console without docker = %d, want 502", c)
+	}
+}
+
+// TestStartDocker runs the real launcher against a script named docker, with
+// PATH holding nothing else, so an installed docker can't be picked up.
+func TestStartDocker(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho \"$# $2 $HR_INHERITED $TS_AUTHKEY\"\necho oops >&2\nexit 3\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("HR_INHERITED", "inherited")
+	t.Setenv("TS_AUTHKEY", "static")
+	orig := startDocker
+	t.Cleanup(func() { startDocker = orig })
+	startDocker = realStartDocker
+
+	out, err := dockerOutput("a", "b c")
+	if string(out) != "2 b c inherited static\n" || err == nil || err.Error() != "exit status 3" {
+		t.Fatalf("dockerOutput = %q, %v", out, err)
+	}
+	out, err = dockerCombined([]string{"TS_AUTHKEY=minted"}, "a", "b c")
+	if string(out) != "2 b c inherited minted\noops\n" || err == nil {
+		t.Fatalf("dockerCombined = %q, %v", out, err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	if err := dockerRun(nil, nil, nil, "ps"); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("missing docker = %v, want exec.ErrNotFound", err)
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// damagedWorlds creates worlds "one" and "two", then cuts the end off
+// worlds.json, as an interrupted write would.
+func damagedWorlds(t *testing.T) http.Handler {
+	t.Helper()
+	mux := setupTest(t)
+	as("kid@example.com", roleUser)
+	for _, n := range []string{"one", "two"} {
+		if c := post(mux, "/new", url.Values{"name": {n}}); c != 302 {
+			t.Fatalf("create %s = %d, want 302", n, c)
+		}
+	}
+	b := mustRead(t, worldsFile)
+	if err := os.WriteFile(worldsFile, []byte(b[:len(b)-3]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return mux
+}
+
+func TestDamagedManifestIsNeverOverwritten(t *testing.T) {
+	mux := damagedWorlds(t)
+	manifest, compose := mustRead(t, worldsFile), mustRead(t, composeFile)
+
+	for _, p := range []string{"/new", "/clone/one", "/settings/one", "/delete/one",
+		"/permission/one", "/start/one", "/stop/one", "/restart/one", "/update/one",
+		"/backup/one", "/command/one"} {
+		if c := post(mux, p, url.Values{"name": {"three"}, "newname": {"three"}}); c != 500 {
+			t.Errorf("POST %s = %d, want 500", p, c)
+		}
+	}
+	// ensureSidecar and updateWorld call regen without holding a loaded list.
+	if err := regen(); err == nil {
+		t.Error("regen must fail when worlds.json is damaged")
+	}
+
+	if got := mustRead(t, worldsFile); got != manifest {
+		t.Errorf("worlds.json changed:\n%s", got)
+	}
+	if got := mustRead(t, composeFile); got != compose {
+		t.Errorf("docker-compose.yml changed:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "three")); !os.IsNotExist(err) {
+		t.Errorf("a refused create or clone left a data directory (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "one")); err != nil {
+		t.Errorf("a refused delete touched world data: %v", err)
+	}
+}
+
+func TestDamagedManifestIsReported(t *testing.T) {
+	mux := damagedWorlds(t)
+	fetch := func(path string) (int, string) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return rec.Code, rec.Body.String()
+	}
+
+	code, body := fetch("/")
+	if code != 500 || !strings.Contains(body, "worlds.json") {
+		t.Errorf("GET / = %d, want a 500 naming worlds.json:\n%s", code, body)
+	}
+	for _, bad := range []string{"No worlds yet", `id="newbtn"`, dataDir} {
+		if strings.Contains(body, bad) {
+			t.Errorf("GET / must not contain %q", bad)
+		}
+	}
+
+	code, body = fetch("/api/worlds")
+	var e struct{ Error string }
+	if err := json.Unmarshal([]byte(body), &e); code != 500 || err != nil || e.Error == "" {
+		t.Errorf("GET /api/worlds = %d %q, want a 500 with a JSON error", code, body)
+	}
+	if strings.Contains(body, dataDir) {
+		t.Errorf("GET /api/worlds leaked a server path: %s", body)
+	}
+
+	if code, _ = fetch("/world/one"); code != 500 {
+		t.Errorf("GET /world/one = %d, want 500", code)
+	}
+}
+
+func TestMissingManifestIsEmpty(t *testing.T) {
+	mux := setupTest(t)
+	as("kid@example.com", roleUser)
+	if ws, err := load(); err != nil || len(ws) != 0 {
+		t.Fatalf("load with no file = %v, %v; want empty and no error", ws, err)
+	}
+	if c := get(mux, "/"); c != 200 {
+		t.Fatalf("GET / = %d, want 200", c)
+	}
+	if c := post(mux, "/new", url.Values{"name": {"first"}}); c != 302 {
+		t.Fatalf("first POST /new = %d, want 302", c)
+	}
+	if ws := mustLoad(t); len(ws) != 1 || ws[0].Name != "first" {
+		t.Fatalf("after first create: %+v", ws)
+	}
+}
+
+func TestLoadReadError(t *testing.T) {
+	setupTest(t)
+	if err := os.Mkdir(worldsFile, 0o755); err != nil { // exists, but can't be read as a file
+		t.Fatal(err)
+	}
+	if ws, err := load(); err == nil {
+		t.Fatalf("load of an unreadable file = %v, want an error", ws)
+	}
+	// The rename fails too; the temp file must not be left behind.
+	if err := save([]world{{Name: "w"}}); err == nil {
+		t.Fatal("save over a directory must fail")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dataDir, ".worlds.json.tmp-*")); len(left) != 0 {
+		t.Fatalf("temp files left behind: %v", left)
+	}
+}
+
+func TestSaveKeepsFileMode(t *testing.T) {
+	setupTest(t)
+	check := func(want os.FileMode) {
+		t.Helper()
+		if err := save([]world{{Name: "w"}}); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(worldsFile)
+		if err != nil || fi.Mode().Perm() != want {
+			t.Fatalf("mode = %v (err=%v), want %v", fi.Mode().Perm(), err, want)
+		}
+	}
+	check(0o644) // new file
+	if err := os.Chmod(worldsFile, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	check(0o640) // existing file
+}
+
+func TestFailedSaveIsReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	mux := setupTest(t)
+	// Keep the manifest in its own directory, so it alone can be made
+	// unwritable while world data and the compose file stay writable.
+	state := filepath.Join(dataDir, "state")
+	if err := os.Mkdir(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	worldsFile = filepath.Join(state, "worlds.json")
+	as("kid@example.com", roleUser)
+	if c := post(mux, "/new", url.Values{"name": {"one"}}); c != 302 {
+		t.Fatalf("create = %d, want 302", c)
+	}
+	// A directory that was there before a clone is not the clone's to remove.
+	if err := os.Mkdir(filepath.Join(dataDir, "leftover"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest, compose := mustRead(t, worldsFile), mustRead(t, composeFile)
+	if err := os.Chmod(state, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(state, 0o755) })
+
+	for _, c := range []struct {
+		path string
+		form url.Values
+	}{
+		{"/new", url.Values{"name": {"two"}}},
+		{"/settings/one", url.Values{"mode": {"creative"}}},
+		{"/clone/one", url.Values{"newname": {"two"}}},
+		{"/clone/one", url.Values{"newname": {"leftover"}}},
+		{"/delete/one", nil},
+	} {
+		if code := post(mux, c.path, c.form); code != 500 {
+			t.Errorf("POST %s %v = %d, want 500", c.path, c.form, code)
+		}
+	}
+	if got := mustRead(t, worldsFile); got != manifest {
+		t.Errorf("worlds.json changed:\n%s", got)
+	}
+	if got := mustRead(t, composeFile); got != compose {
+		t.Errorf("docker-compose.yml changed:\n%s", got)
+	}
+	for name, want := range map[string]bool{"one": true, "leftover": true, "two": false} {
+		if _, err := os.Stat(filepath.Join(dataDir, name)); (err == nil) != want {
+			t.Errorf("data directory %q exists = %v, want %v", name, err == nil, want)
+		}
+	}
+}
+
+func TestFailedRegenIsReported(t *testing.T) {
+	mux := setupTest(t)
+	as("kid@example.com", roleUser)
+	post(mux, "/new", url.Values{"name": {"one"}})
+	composeFile = filepath.Join(dataDir, "missing", "docker-compose.yml")
+	for _, p := range []string{"/new", "/settings/one", "/update/one", "/clone/one", "/delete/one"} {
+		if c := post(mux, p, url.Values{"name": {"two"}, "newname": {"three"}}); c != 500 {
+			t.Errorf("POST %s = %d, want 500", p, c)
+		}
 	}
 }

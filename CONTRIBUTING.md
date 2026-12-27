@@ -66,21 +66,39 @@ PRs into `main` from a branch in this repo, the image is built by the
 `Publish image` check instead of the `CI` one, so both must be green. Fork PRs
 get the Docker build in `CI`. Run `docker build` locally either way.
 
+To see which functions your tests reach, from `app/`:
+
+```bash
+go test -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out          # per function; -html= for line by line
+```
+
+CI puts the same per-function figures in the job summary, lowest first, and
+uploads `coverage.out` as the `coverage` artifact. There's no minimum, but new
+code showing up at 0% is a good hint that it needs a test. Some handlers shell
+out to `docker`, so expect slightly lower figures on a machine without it. The
+total from `go tool cover -func` is slightly different from the one `go test` and
+the job summary show, because it skips function literals held in package-level
+vars (such as `requester`).
+
 ## Testing conventions
 
-Tests live in `app/main_test.go` and run with **no Docker daemon present** —
-the `docker`/`docker compose` helpers are fire-and-forget (they log and move
-on), so most handler tests only assert on auth/validation status codes
-(403/400/302), not real container state. Don't add assertions that depend on a
-real `docker` call succeeding.
+Tests live in `app/main_test.go` and **never run the real `docker`**, whether or
+not it's installed; `TestMain` blocks it for the whole suite. The
+`docker`/`docker compose` helpers are fire-and-forget (they log and move on),
+so a failed call doesn't change the HTTP status. Assert on status codes
+(403/400/302) for auth/validation, and on the recorded `docker` arguments for
+what a handler does to containers.
 
-Two package-level `var` seams let tests stand in for the environment:
+Three package-level `var` seams let tests stand in for the environment:
 
 - **`requester`** — stub identity/role with the `as(login, role)` helper (restored via `t.Cleanup`).
 - **`sendCommand`** — stub the console `docker exec` call.
+- **`startDocker`** — every `docker` command goes through it. `stubDocker(t, reply)` installs a fake that returns your output and records the arguments in `calls`.
 
-`setupTest(t)` wires a fresh temp `DATA_DIR` and returns the router; `post()` /
-`get()` are thin `httptest` wrappers. Copy the shape of an existing test.
+`setupTest(t)` wires a fresh temp `DATA_DIR`, installs a fake `docker` with no
+containers, and returns the router; `post()` / `get()` are thin `httptest`
+wrappers. Copy the shape of an existing test.
 
 ## Architecture & conventions
 

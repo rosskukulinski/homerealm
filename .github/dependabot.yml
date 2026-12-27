@@ -32,9 +32,15 @@ updates:
     directory: /app
     schedule:
       interval: weekly
+    groups:
+      images:
+        update-types: [minor, patch]
 
   # The docker-socket-proxy image pinned by digest in docker-compose.yml.
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
+    groups:
+      images:
+        update-types: [minor, patch]
