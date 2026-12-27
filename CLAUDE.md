@@ -20,7 +20,7 @@ go test ./... -run TestName -v        # single test, verbose
 go run .                              # run locally (see "Running locally" below)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. Match all of that before considering a change done.
+CI (`.github/workflows/ci.yml`) has two independent jobs. `check` runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. `govulncheck` runs the vulnerability scan (`go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...` from `app/`), and is the only job that also runs weekly on `main`. Match all of that before considering a change done.
 
 ### Running locally
 
