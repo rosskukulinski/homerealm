@@ -83,8 +83,9 @@ vars (such as `requester`).
 
 ## Testing conventions
 
-Tests live in `app/main_test.go` and **never run the real `docker`**, whether or
-not it's installed; `TestMain` blocks it for the whole suite. The
+Tests live in `app/main_test.go` (fuzz targets in `app/fuzz_test.go`) and
+**never run the real `docker`**, whether or not it's installed; `TestMain`
+blocks it for the whole suite. The
 `docker`/`docker compose` helpers are fire-and-forget (they log and move on),
 so a failed call doesn't change the HTTP status. Assert on status codes
 (403/400/302) for auth/validation, and on the recorded `docker` arguments for
@@ -99,6 +100,16 @@ Three package-level `var` seams let tests stand in for the environment:
 `setupTest(t)` wires a fresh temp `DATA_DIR`, installs a fake `docker` with no
 containers, and returns the router; `post()` / `get()` are thin `httptest`
 wrappers. Copy the shape of an existing test.
+
+Fuzz targets' seed inputs run with every `go test`, and a separate CI job fuzzes
+each target for 15 s. To fuzz one yourself, from `app/`:
+
+```bash
+go test -run '^$' -fuzz '^FuzzParsePlayers$' -fuzztime 15s .
+```
+
+If it fails, Go saves the input under `app/testdata/fuzz/` — commit that file
+with the fix. A failure can be an old bug your PR didn't cause; say so in the PR.
 
 ## Architecture & conventions
 

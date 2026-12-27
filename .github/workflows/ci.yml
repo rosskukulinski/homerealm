@@ -75,9 +75,35 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: app/go.mod
-          # Both jobs would share one cache key; leave the cache to `check` so
-          # it always holds the build and test output.
+          # This job and `check` would share one cache key; leave the cache to
+          # `check` so it always holds the build and test output.
           cache: false
       - name: Vulnerability scan (govulncheck)
         working-directory: app
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+
+  # Its own job so a failure here is visibly "fuzzing found something" —
+  # possibly an old bug the PR didn't cause — and not a broken build.
+  fuzz:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One runner per target: a cold instrumented build takes most of two
+    # minutes, so fuzzing them one after another overran three.
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzParsePlayers, FuzzComposeSeed, FuzzLoadManifest, FuzzCSRFSafe]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/go.mod
+          # Hashing this file too gives the job a different cache key from
+          # check's, so its fuzz-instrumented build gets cached as well.
+          cache-dependency-path: |
+            app/go.sum
+            .github/workflows/ci.yml
+      - name: Fuzz for 15s
+        working-directory: app
+        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 15s .

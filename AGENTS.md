@@ -20,6 +20,7 @@ gofmt -l .                                              # must be empty
 go vet ./...
 go build ./...
 go test ./...                                           # CI adds -coverprofile=coverage.out; no minimum
+go test -run '^$' -fuzz '^FuzzName$' -fuzztime 15s .     # if you touched code a fuzz target covers
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...   # 0 reachable
 cd .. && shellcheck setup.sh cli/mc-world               # if you touched shell
 docker build ./app                                      # if you touched the build/Dockerfile
