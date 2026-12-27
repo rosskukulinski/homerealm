@@ -31,6 +31,7 @@ import (
 	"image/png"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -607,7 +608,19 @@ func own(path string) {
 	exec.Command("chmod", "-R", "u+rwX,g+rwX", path).Run()
 }
 
-var playerRe = regexp.MustCompile(`Player connected: ([^,]+), xuid: (\d+)`)
+// The name stops at a line break so a cut-off log line can't swallow the next
+// player's.
+var playerRe = regexp.MustCompile(`Player connected: ([^,\r\n]+), xuid: (\d+)`)
+
+// parsePlayers extracts xuid -> gamertag from container logs; the latest
+// connection wins, so a renamed player shows their current name.
+func parsePlayers(logs string) map[string]string {
+	players := map[string]string{}
+	for _, m := range playerRe.FindAllStringSubmatch(logs, -1) {
+		players[m[2]] = strings.TrimSpace(m[1])
+	}
+	return players
+}
 
 // seenPlayers merges players from container logs into a persistent per-world roster.
 func seenPlayers(name string) map[string]string {
@@ -617,9 +630,7 @@ func seenPlayers(name string) map[string]string {
 		json.Unmarshal(b, &roster)
 	}
 	logs, _ := exec.Command("docker", "logs", "mc-"+name).Output()
-	for _, m := range playerRe.FindAllStringSubmatch(string(logs), -1) {
-		roster[m[2]] = strings.TrimSpace(m[1])
-	}
+	maps.Copy(roster, parsePlayers(string(logs)))
 	if b, err := json.Marshal(roster); err == nil {
 		os.WriteFile(rosterFile, b, 0o644)
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +16,7 @@ import (
 	"time"
 )
 
-func setupTest(t *testing.T) http.Handler {
+func setupTest(t testing.TB) http.Handler {
 	t.Helper()
 	dir := t.TempDir()
 	dataDir = dir
@@ -457,6 +458,24 @@ func TestVersionParsing(t *testing.T) {
 	} {
 		if got := verEqual(c.a, c.b); got != c.eq {
 			t.Fatalf("verEqual(%q, %q) = %v, want %v", c.a, c.b, got, c.eq)
+		}
+	}
+}
+
+func TestParsePlayers(t *testing.T) {
+	for _, c := range []struct {
+		name, logs string
+		want       map[string]string
+	}{
+		{"normal", "[INFO] Player connected: Steve, xuid: 2535400000000001\n[INFO] Player connected: Alex Two, xuid: 2535400000000002, pfid: ab\n",
+			map[string]string{"2535400000000001": "Steve", "2535400000000002": "Alex Two"}},
+		{"cut-off line", "Player connected: a\nPlayer connected: b, xuid: 123456", map[string]string{"123456": "b"}},
+		{"cut-off CRLF line", "Player connected: a\r\nPlayer connected: b, xuid: 123456\r\n", map[string]string{"123456": "b"}},
+		{"renamed player", "Player connected: old, xuid: 123456\nPlayer connected: new, xuid: 123456\n", map[string]string{"123456": "new"}},
+		{"no players", "Server started.\n", map[string]string{}},
+	} {
+		if got := parsePlayers(c.logs); !maps.Equal(got, c.want) {
+			t.Errorf("%s: parsePlayers = %q, want %q", c.name, got, c.want)
 		}
 	}
 }
