@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"os"
 	"regexp"
@@ -43,8 +44,18 @@ func FuzzComposeSeed(f *testing.F) {
 		tb.Helper()
 		w := defaultWorld("fuzz", 19132, "", "survival")
 		w.Seed = seed
-		save([]world{w})
-		regen()
+		// Not save(): it syncs to disk every time, which left the fuzzer with
+		// only a hundred or so runs a second.
+		manifest, err := json.Marshal([]world{w})
+		if err != nil {
+			tb.Fatal(err)
+		}
+		if err := os.WriteFile(worldsFile, manifest, 0o644); err != nil {
+			tb.Fatal(err)
+		}
+		if err := regen(); err != nil {
+			tb.Fatal(err)
+		}
 		b, err := os.ReadFile(composeFile)
 		if err != nil {
 			tb.Fatal(err)
@@ -89,8 +100,12 @@ func FuzzComposeSeed(f *testing.F) {
 			t.Errorf("seed %q left an unescaped $: %s", seed, quoted)
 		}
 		// Compare with the stored seed: saving as JSON replaces invalid UTF-8.
+		ws, err := load()
+		if err != nil {
+			t.Fatal(err)
+		}
 		val, err := strconv.Unquote(quoted)
-		if stored := load()[0].Seed; err != nil || strings.ReplaceAll(val, "$$", "$") != stored {
+		if stored := ws[0].Seed; err != nil || strings.ReplaceAll(val, "$$", "$") != stored {
 			t.Errorf("seed %q does not read back from %s (%v)", stored, quoted, err)
 		}
 	})
@@ -117,7 +132,8 @@ func FuzzLoadManifest(f *testing.F) {
 		// without a panic is the whole assertion.
 		for _, discovery = range []bool{false, true} {
 			regen()
-			alloc(load())
+			ws, _ := load() // most inputs are damaged manifests, so errors are fine
+			alloc(ws)
 		}
 	})
 }
@@ -129,6 +145,7 @@ func FuzzCSRFSafe(f *testing.F) {
 		{"http://HomeRealm:8090", "homerealm:8090"},
 		{"http://homerealm:8091", "homerealm:8090"},
 		{"https://homerealm.evil.example", "homerealm"},
+		{"https://evilhomerealm", "homerealm"},
 		{"https://homerealm@evil.example", "homerealm"},
 		{"https://evil.example/homerealm", "homerealm"},
 		{"https://evil.example?//homerealm", "homerealm"},

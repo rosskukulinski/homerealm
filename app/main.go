@@ -30,6 +30,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
 	"net/http"
@@ -208,24 +209,105 @@ func defaultWorld(name string, port int, ip, mode string) world {
 
 var mu sync.Mutex // serializes mutations of worlds.json + compose state
 
-func load() []world {
+// load reads the manifest. Only a missing file means "no worlds yet"; any
+// other failure is an error, because a caller that mistook a damaged file for
+// an empty list would overwrite every world's record on its next save.
+func load() ([]world, error) {
 	b, err := os.ReadFile(worldsFile)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var ws []world
 	if err := json.Unmarshal(b, &ws); err != nil {
-		log.Printf("worlds.json unreadable: %v", err)
-		return nil
+		return nil, fmt.Errorf("parse %s: %w", worldsFile, err)
 	}
-	return ws
+	return ws, nil
 }
 
-func save(ws []world) {
-	b, _ := json.MarshalIndent(ws, "", " ")
-	if err := os.WriteFile(worldsFile, b, 0o644); err != nil {
-		log.Printf("save worlds.json: %v", err)
+// save replaces the manifest atomically (temp file + rename), so a crash or
+// full disk leaves the old file intact and load, which many handlers call
+// without holding mu, never sees a half-written one.
+func save(ws []world) error {
+	mode := fs.FileMode(0o644)
+	if fi, err := os.Stat(worldsFile); err == nil {
+		mode = fi.Mode().Perm()
 	}
+	b, _ := json.MarshalIndent(ws, "", " ")
+	f, err := os.CreateTemp(filepath.Dir(worldsFile), ".worlds.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name()) // no-op once renamed
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(mode) // CreateTemp makes it 0600
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), worldsFile)
+	}
+	return err
+}
+
+const (
+	loadFailed  = "worlds.json can't be read, so nothing was changed — repair or restore the file (details in the panel log)"
+	saveFailed  = "worlds.json couldn't be saved, so the change was not made (details in the panel log)"
+	regenFailed = "docker-compose.yml couldn't be updated, so containers may not match the world list (details in the panel log)"
+)
+
+// stateError reports a manifest/compose failure as a 500. The underlying
+// error goes only to the log: the LAN listener is unauthenticated.
+func stateError(w http.ResponseWriter, msg string, err error) {
+	log.Printf("%s: %v", msg, err)
+	http.Error(w, msg, 500)
+}
+
+// ---------- docker ----------
+
+// startDocker launches one docker CLI command; the returned wait blocks until
+// it exits. Every docker call in the panel goes through here. extraEnv is
+// added to the panel's own environment, and output on a nil stream is
+// discarded. A var so tests can stand in for docker: they must never reach
+// the real one, because real deployments use the same compose project.
+var startDocker = func(ctx context.Context, extraEnv []string, stdout, stderr io.Writer, args ...string) (wait func() error, err error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	if extraEnv != nil {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd.Wait, nil
+}
+
+func dockerRun(extraEnv []string, stdout, stderr io.Writer, args ...string) error {
+	wait, err := startDocker(context.Background(), extraEnv, stdout, stderr, args...)
+	if err != nil {
+		return err
+	}
+	return wait()
+}
+
+// dockerOutput returns stdout only; dockerCombined interleaves stderr.
+func dockerOutput(args ...string) ([]byte, error) {
+	var b bytes.Buffer
+	err := dockerRun(nil, &b, nil, args...)
+	return b.Bytes(), err
+}
+
+func dockerCombined(extraEnv []string, args ...string) ([]byte, error) {
+	var b bytes.Buffer
+	err := dockerRun(extraEnv, &b, &b, args...)
+	return b.Bytes(), err
 }
 
 // worldStatus reports the container state, refined for running worlds into
@@ -242,14 +324,14 @@ var versionRe = regexp.MustCompile(`Version:? v?(\d+\.\d+\.\d+(?:\.\d+)?)`)
 // stopped worlds — they run VERSION: LATEST, so whatever they logged last
 // time may no longer be what the next start downloads.
 func worldStatusVersion(name string) (status, version string) {
-	out, err := exec.Command("docker", "inspect", "-f",
-		"{{.State.Status}}|{{.State.StartedAt}}", "mc-"+name).Output()
+	out, err := dockerOutput("inspect", "-f",
+		"{{.State.Status}}|{{.State.StartedAt}}", "mc-"+name)
 	if err != nil {
 		return "stopped", ""
 	}
 	st, startedAt, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
 	if st == "running" && startedAt != "" {
-		logs, _ := exec.Command("docker", "logs", "--since", startedAt, "mc-"+name).CombinedOutput()
+		logs, _ := dockerCombined(nil, "logs", "--since", startedAt, "mc-"+name)
 		if m := versionRe.FindSubmatch(logs); m != nil {
 			version = string(m[1])
 		}
@@ -267,8 +349,8 @@ func worldStatusVersion(name string) (status, version string) {
 // this next to the game status is what makes the panel honest. A var so
 // tests can stub it without docker.
 var sidecarWarn = func(name string) string {
-	out, err := exec.Command("docker", "inspect", "-f",
-		"{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}", "ts-"+name).Output()
+	out, err := dockerOutput("inspect", "-f",
+		"{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}", "ts-"+name)
 	if err != nil {
 		return "tailnet sidecar missing — press Restart"
 	}
@@ -283,7 +365,7 @@ var sidecarWarn = func(name string) string {
 			}
 		}
 	}
-	st, err := exec.Command("docker", "exec", "ts-"+name, "tailscale", "status", "--json", "--peers=false").Output()
+	st, err := dockerOutput("exec", "ts-"+name, "tailscale", "status", "--json", "--peers=false")
 	if err != nil {
 		return "tailnet sidecar not responding"
 	}
@@ -304,7 +386,7 @@ type dockerStat struct {
 // than one docker-stats process per world), keyed by world name.
 func dockerStats() map[string]dockerStat {
 	out := map[string]dockerStat{}
-	b, err := exec.Command("docker", "stats", "--no-stream", "--format", "{{json .}}").Output()
+	b, err := dockerOutput("stats", "--no-stream", "--format", "{{json .}}")
 	if err != nil {
 		return out
 	}
@@ -322,11 +404,16 @@ func dockerStats() map[string]dockerStat {
 
 // regen rewrites the generated compose file: per world, a tailscale/tailscale
 // sidecar (the world's tailnet node, mc-<name>) plus the Bedrock server
-// sharing its network namespace.
-func regen() {
+// sharing its network namespace. If the manifest can't be read, the existing
+// compose file is left alone.
+func regen() error {
+	ws, err := load()
+	if err != nil {
+		return err
+	}
 	var b strings.Builder
 	b.WriteString("# GENERATED by homerealm — edit via the panel or CLI, not by hand.\nservices:\n")
-	for _, w := range load() {
+	for _, w := range ws {
 		env := [][2]string{
 			{"EULA", "TRUE"}, {"VERSION", "LATEST"}, {"SERVER_NAME", w.Name},
 			{"GAMEMODE", w.Mode}, {"DIFFICULTY", w.Difficulty},
@@ -377,19 +464,13 @@ func regen() {
 	if discovery {
 		fmt.Fprintf(&b, "networks:\n  %s: { external: true }\n", macvlanNetwork)
 	}
-	if err := os.WriteFile(composeFile, []byte(b.String()), 0o644); err != nil {
-		log.Printf("write compose: %v", err)
-	}
+	return os.WriteFile(composeFile, []byte(b.String()), 0o644)
 }
 
 func compose(args ...string) { composeEnv(nil, args...) }
 
 func composeEnv(extraEnv []string, args ...string) {
-	cmd := exec.Command("docker", append([]string{"compose", "-p", project, "-f", composeFile}, args...)...)
-	if extraEnv != nil {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
-	out, err := cmd.CombinedOutput()
+	out, err := dockerCombined(extraEnv, append([]string{"compose", "-p", project, "-f", composeFile}, args...)...)
 	if err != nil {
 		s := string(out)
 		if len(s) > 500 {
@@ -423,7 +504,7 @@ func composeUpArgs(name string, force bool) {
 }
 
 func docker(args ...string) {
-	if err := exec.Command("docker", args...).Run(); err != nil {
+	if err := dockerRun(nil, nil, nil, args...); err != nil {
 		log.Printf("docker %v: %v", args, err)
 	}
 }
@@ -629,7 +710,7 @@ func seenPlayers(name string) map[string]string {
 	if b, err := os.ReadFile(rosterFile); err == nil {
 		json.Unmarshal(b, &roster)
 	}
-	logs, _ := exec.Command("docker", "logs", "mc-"+name).Output()
+	logs, _ := dockerOutput("logs", "mc-"+name)
 	maps.Copy(roster, parsePlayers(string(logs)))
 	if b, err := json.Marshal(roster); err == nil {
 		os.WriteFile(rosterFile, b, 0o644)
@@ -737,7 +818,8 @@ type pageView struct {
 	Build                  template.HTML
 	Identity, Role         string
 	CanCreate, IsReader    bool
-	ShowFilter             bool // enough worlds that a name filter earns its place
+	LoadError              string // set when worlds.json is unreadable: shown instead of the list
+	ShowFilter             bool   // enough worlds that a name filter earns its place
 }
 
 // worldPageView backs the per-world detail page (/world/<name>).
@@ -891,20 +973,26 @@ func canManage(login string, rl role, w *world) bool {
 		(rl == roleUser && w.Owner != "" && strings.EqualFold(w.Owner, login))
 }
 
-// authWorld guards a mutating route on one world: 404 if it doesn't exist,
-// 403 if the requester may not manage it. Returns nil on failure (response
-// already written).
-func authWorld(w http.ResponseWriter, r *http.Request, ws []world, name string) *world {
+// authWorld loads the manifest and guards a mutating route on one world: 500
+// if the manifest can't be read, 404 if the world doesn't exist, 403 if the
+// requester may not manage it. Returns the full list and the world's entry in
+// it; the entry is nil on failure (response already written).
+func authWorld(w http.ResponseWriter, r *http.Request, name string) ([]world, *world) {
+	ws, err := load()
+	if err != nil {
+		stateError(w, loadFailed, err)
+		return nil, nil
+	}
 	wd := findWorld(ws, name)
 	if wd == nil {
 		http.Error(w, "no such world", 404)
-		return nil
+		return nil, nil
 	}
 	if login, rl := requester(r); !canManage(login, rl, wd) {
 		http.Error(w, "forbidden — not your world (owner: "+orDash(wd.Owner)+")", 403)
-		return nil
+		return nil, nil
 	}
-	return wd
+	return ws, wd
 }
 
 func orDash(s string) string {
@@ -957,10 +1045,15 @@ func index(w http.ResponseWriter, r *http.Request) {
 	view := pageView{Presets: presets, Version: appVersion, Build: buildLabel(),
 		Identity: login, Role: rl.String(),
 		CanCreate: rl >= roleUser, IsReader: rl == roleReader}
+	ws, err := load()
+	if err != nil {
+		log.Printf("%s: %v", loadFailed, err)
+		view.LoadError, view.CanCreate = loadFailed, false
+	}
 	stats := dockerStats()
 	peers := tailscalePeers(r.Context())
 	var mine, others []worldView
-	for _, wd := range load() {
+	for _, wd := range ws {
 		wv := buildWorldView(wd, login, rl, stats[wd.Name], peers["mc-"+wd.Name])
 		if login != "" && strings.EqualFold(wd.Owner, login) {
 			mine = append(mine, wv)
@@ -983,6 +1076,9 @@ func index(w http.ResponseWriter, r *http.Request) {
 		view.DiscoveryNote = "On Tailscale devices, add worlds via Servers → Add Server with address mc-<name>, port 19132."
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if view.LoadError != "" {
+		w.WriteHeader(500)
+	}
 	if err := listPage.ExecuteTemplate(w, "base.tmpl", view); err != nil {
 		log.Printf("render: %v", err)
 	}
@@ -993,7 +1089,12 @@ func index(w http.ResponseWriter, r *http.Request) {
 // requester can't use and every action stays server-enforced.
 func worldDetail(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	wd := findWorld(load(), name)
+	ws, err := load()
+	if err != nil {
+		stateError(w, loadFailed, err)
+		return
+	}
+	wd := findWorld(ws, name)
 	if wd == nil {
 		http.NotFound(w, r)
 		return
@@ -1036,6 +1137,14 @@ func apiWorlds(w http.ResponseWriter, r *http.Request) {
 		Mem   string `json:"mem,omitempty"`
 		Warn  string `json:"warn,omitempty"`
 	}
+	w.Header().Set("Content-Type", "application/json")
+	ws, err := load()
+	if err != nil {
+		log.Printf("%s: %v", loadFailed, err)
+		w.WriteHeader(500)
+		json.NewEncoder(w).Encode(map[string]string{"error": loadFailed})
+		return
+	}
 	_, rl := requester(r)
 	identified := rl >= roleUser
 	var stats map[string]dockerStat
@@ -1043,7 +1152,7 @@ func apiWorlds(w http.ResponseWriter, r *http.Request) {
 		stats = dockerStats() // skip the docker-stats call for anonymous pollers
 	}
 	out := []wireWorld{}
-	for _, wd := range load() {
+	for _, wd := range ws {
 		st, mcv := worldStatusVersion(wd.Name)
 		ww := wireWorld{
 			Name: wd.Name, Status: st, Tailnet: "mc-" + wd.Name,
@@ -1059,7 +1168,6 @@ func apiWorlds(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, ww)
 	}
-	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
 }
 
@@ -1099,7 +1207,11 @@ func newWorld(w http.ResponseWriter, r *http.Request) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	ws := load()
+	ws, err := load()
+	if err != nil {
+		stateError(w, loadFailed, err)
+		return
+	}
 	name := strings.ToLower(strings.TrimSpace(r.FormValue("name")))
 	var pre *preset
 	for i := range presets {
@@ -1138,12 +1250,18 @@ func newWorld(w http.ResponseWriter, r *http.Request) {
 	} else if mode == "creative" {
 		wd.Difficulty, wd.Cheats = "peaceful", true
 	}
+	if err := save(append(ws, wd)); err != nil {
+		stateError(w, saveFailed, err)
+		return
+	}
 	d := filepath.Join(dataDir, name)
 	os.MkdirAll(d, 0o775)
 	own(d)
 	os.MkdirAll(filepath.Join(tsStateRoot, name), 0o700)
-	save(append(ws, wd))
-	regen()
+	if err := regen(); err != nil {
+		stateError(w, regenFailed, err)
+		return
+	}
 	composeUp(name)
 	applyGamerules(name)
 	back(w, r)
@@ -1161,9 +1279,8 @@ func setToggles(wd *world, r *http.Request) {
 func settings(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
-	ws := load()
 	name := r.PathValue("name")
-	wd := authWorld(w, r, ws, name)
+	ws, wd := authWorld(w, r, name)
 	if wd == nil {
 		return
 	}
@@ -1179,8 +1296,14 @@ func settings(w http.ResponseWriter, r *http.Request) {
 	wd.MaxPlayers = clamp(formInt(r, "max_players", 10), 1, 30)
 	wd.ViewDistance = clamp(formInt(r, "view_distance", 10), 5, 32)
 	setToggles(wd, r)
-	save(ws)
-	regen()
+	if err := save(ws); err != nil {
+		stateError(w, saveFailed, err)
+		return
+	}
+	if err := regen(); err != nil {
+		stateError(w, regenFailed, err)
+		return
+	}
 	composeUp(name)
 	applyGamerules(name)
 	back(w, r)
@@ -1190,7 +1313,7 @@ func permission(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	xuid, level := r.FormValue("xuid"), r.FormValue("level")
@@ -1207,7 +1330,11 @@ func clone(w http.ResponseWriter, r *http.Request) {
 	login, rl := requester(r)
 	mu.Lock()
 	defer mu.Unlock()
-	ws := load()
+	ws, err := load()
+	if err != nil {
+		stateError(w, loadFailed, err)
+		return
+	}
 	name := r.PathValue("name")
 	src := findWorld(ws, name)
 	if src == nil {
@@ -1233,27 +1360,38 @@ func clone(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no free world IPs — raise WORLD_IP_LAST", 507)
 		return
 	}
+	dst := filepath.Join(dataDir, newname)
+	_, statErr := os.Stat(dst)
 	wasRunning := worldStatus(name) == "running"
 	if wasRunning { // cold copy: leveldb hates live copies
 		docker("stop", "mc-"+name)
 	}
-	if err := os.CopyFS(filepath.Join(dataDir, newname), os.DirFS(filepath.Join(dataDir, name))); err != nil {
+	if err := os.CopyFS(dst, os.DirFS(filepath.Join(dataDir, name))); err != nil {
 		log.Printf("clone copy: %v", err)
 	}
-	oldWorld := filepath.Join(dataDir, newname, "worlds", name)
+	oldWorld := filepath.Join(dst, "worlds", name)
 	if _, err := os.Stat(oldWorld); err == nil {
-		os.Rename(oldWorld, filepath.Join(dataDir, newname, "worlds", newname))
+		os.Rename(oldWorld, filepath.Join(dst, "worlds", newname))
 	}
-	own(filepath.Join(dataDir, newname))
+	own(dst)
 	if wasRunning {
 		docker("start", "mc-"+name)
 	}
 	wd := *src
 	wd.Name, wd.Port, wd.IP = newname, port, ip
 	wd.Owner = login
+	if err := save(append(ws, wd)); err != nil {
+		if errors.Is(statErr, fs.ErrNotExist) { // drop our copy only, never a directory that was already there
+			os.RemoveAll(dst)
+		}
+		stateError(w, saveFailed, err)
+		return
+	}
 	os.MkdirAll(filepath.Join(tsStateRoot, newname), 0o700) // fresh tailnet identity
-	save(append(ws, wd))
-	regen()
+	if err := regen(); err != nil {
+		stateError(w, regenFailed, err)
+		return
+	}
 	composeUp(newname)
 	applyGamerules(newname)
 	back(w, r)
@@ -1262,16 +1400,22 @@ func clone(w http.ResponseWriter, r *http.Request) {
 func deleteWorld(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	defer mu.Unlock()
-	ws := load()
 	name := r.PathValue("name")
-	if authWorld(w, r, ws, name) == nil {
+	ws, wd := authWorld(w, r, name)
+	if wd == nil {
 		return
 	}
-	var keep []world
+	keep := []world{}
 	for _, wd := range ws {
 		if wd.Name != name {
 			keep = append(keep, wd)
 		}
+	}
+	// Save first: if it fails, the world is still listed and must still have
+	// its containers and data.
+	if err := save(keep); err != nil {
+		stateError(w, saveFailed, err)
+		return
 	}
 	compose("rm", "-sf", "mc-"+name, "ts-"+name)
 	arch := filepath.Join(dataDir, "_archive")
@@ -1283,11 +1427,10 @@ func deleteWorld(w http.ResponseWriter, r *http.Request) {
 	// Drop the world's tailnet identity; the node goes offline and can be
 	// removed from the admin console (a restored world re-auths as new).
 	os.RemoveAll(filepath.Join(tsStateRoot, name))
-	if keep == nil {
-		keep = []world{}
+	if err := regen(); err != nil {
+		stateError(w, regenFailed, err)
+		return
 	}
-	save(keep)
-	regen()
 	back(w, r)
 }
 
@@ -1296,16 +1439,18 @@ func deleteWorld(w http.ResponseWriter, r *http.Request) {
 // which never existed for worlds whose compose entry (and sidecar state
 // dir) was never generated. New/Settings/Clone already do this themselves;
 // this covers the same first-touch case for Start/Restart.
-func ensureSidecar(name string) {
+func ensureSidecar(name string) error {
 	stateDir := filepath.Join(tsStateRoot, name)
 	if _, err := os.Stat(stateDir); os.IsNotExist(err) {
 		os.MkdirAll(stateDir, 0o700)
 		own(stateDir)
 	}
-	if err := exec.Command("docker", "inspect", "ts-"+name).Run(); err != nil {
-		regen()
+	if err := dockerRun(nil, nil, nil, "inspect", "ts-"+name); err != nil {
+		if err := regen(); err != nil {
+			return err
+		}
 		composeUp(name)
-		return
+		return nil
 	}
 	// Self-heal: a sidecar that exists but can't carry traffic (never signed
 	// in, crash-looping) is recreated — with a freshly minted key when an
@@ -1313,17 +1458,23 @@ func ensureSidecar(name string) {
 	// attempted when some key source exists; recreating with no key at all
 	// would just crash-loop again.
 	if sidecarWarn(name) != "" && (canMint() || tsAuthKey != "") {
-		regen()
+		if err := regen(); err != nil {
+			return err
+		}
 		composeUp(name)
 	}
+	return nil
 }
 
 func start(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
-	ensureSidecar(name)
+	if err := ensureSidecar(name); err != nil {
+		stateError(w, regenFailed, err)
+		return
+	}
 	docker("start", "ts-"+name, "mc-"+name)
 	applyGamerules(name)
 	back(w, r)
@@ -1331,7 +1482,7 @@ func start(w http.ResponseWriter, r *http.Request) {
 
 func stop(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	docker("stop", "mc-"+name) // sidecar stays up; node stays reachable
@@ -1340,10 +1491,13 @@ func stop(w http.ResponseWriter, r *http.Request) {
 
 func restart(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
-	ensureSidecar(name)
+	if err := ensureSidecar(name); err != nil {
+		stateError(w, regenFailed, err)
+		return
+	}
 	docker("restart", "mc-"+name)
 	applyGamerules(name)
 	back(w, r)
@@ -1355,11 +1509,14 @@ func restart(w http.ResponseWriter, r *http.Request) {
 // Bedrock, where a plain restart only gets the latter.
 func updateWorld(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	docker("pull", bedrockImage)
-	regen()
+	if err := regen(); err != nil {
+		stateError(w, regenFailed, err)
+		return
+	}
 	composeUpArgs(name, true)
 	applyGamerules(name)
 	back(w, r)
@@ -1372,7 +1529,7 @@ func updateWorld(w http.ResponseWriter, r *http.Request) {
 // logs -f` subprocess via CommandContext).
 func consoleStream(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	flusher, ok := w.(http.Flusher)
@@ -1383,14 +1540,13 @@ func consoleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 
-	cmd := exec.CommandContext(r.Context(), "docker", "logs", "-f", "--tail", "200", "mc-"+name)
 	pr, pw := io.Pipe()
-	cmd.Stdout, cmd.Stderr = pw, pw
-	if err := cmd.Start(); err != nil {
+	wait, err := startDocker(r.Context(), nil, pw, pw, "logs", "-f", "--tail", "200", "mc-"+name)
+	if err != nil {
 		http.Error(w, "world not running", 502)
 		return
 	}
-	go func() { cmd.Wait(); pw.Close() }()
+	go func() { wait(); pw.Close() }()
 
 	w.WriteHeader(200)
 	flusher.Flush()
@@ -1406,12 +1562,12 @@ func consoleStream(w http.ResponseWriter, r *http.Request) {
 // send-command script (docker exec, not a shell — no injection risk from
 // the split args). A var so tests can stub it without a live container.
 var sendCommand = func(name string, args []string) error {
-	return exec.Command("docker", append([]string{"exec", "mc-" + name, "send-command"}, args...)...).Run()
+	return dockerRun(nil, nil, nil, append([]string{"exec", "mc-" + name, "send-command"}, args...)...)
 }
 
 func command(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	fields := strings.Fields(r.FormValue("cmd"))
@@ -1449,15 +1605,24 @@ func gamerules(w world) [][2]string {
 
 var gameruleRetryDelay = 5 * time.Second
 
+// background runs work that outlives the request. A var so tests can run it
+// inline rather than leak goroutines into the next test.
+var background = func(f func()) { go f() }
+
 // applyGamerules pushes the world's toggles once the server is up. Async
 // because a booting world takes ~30s to accept console commands; gamerules
 // persist in the world save, so re-applying on every lifecycle event is
 // harmless and keeps the panel's checkboxes authoritative.
 func applyGamerules(name string) {
-	go func() {
+	background(func() {
 		for i := 0; i < 24; i++ { // up to ~2 minutes
 			if worldStatus(name) == "running" {
-				wd := findWorld(load(), name)
+				ws, err := load()
+				if err != nil {
+					log.Printf("gamerules on %s: %v", name, err)
+					return
+				}
+				wd := findWorld(ws, name)
 				if wd == nil {
 					return
 				}
@@ -1470,7 +1635,7 @@ func applyGamerules(name string) {
 			}
 			time.Sleep(gameruleRetryDelay)
 		}
-	}()
+	})
 }
 
 // ---------- backups ----------
@@ -1483,7 +1648,7 @@ type backupView struct{ File, When, Size string }
 // a few seconds of downtime for a running world.
 func backupWorld(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	wasRunning := worldStatus(name) == "running"
@@ -1512,7 +1677,7 @@ var backupFileRe = regexp.MustCompile(`^\d{8}-\d{6}\.tar\.gz$`)
 
 func downloadBackup(w http.ResponseWriter, r *http.Request) {
 	name, file := r.PathValue("name"), r.PathValue("file")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	if !backupFileRe.MatchString(file) {
@@ -1525,7 +1690,7 @@ func downloadBackup(w http.ResponseWriter, r *http.Request) {
 
 func deleteBackup(w http.ResponseWriter, r *http.Request) {
 	name, file := r.PathValue("name"), r.PathValue("file")
-	if authWorld(w, r, load(), name) == nil {
+	if _, wd := authWorld(w, r, name); wd == nil {
 		return
 	}
 	if !backupFileRe.MatchString(file) {
