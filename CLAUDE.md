@@ -20,7 +20,7 @@ go test ./... -run TestName -v        # single test, verbose
 go run .                              # run locally (see "Running locally" below)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. Match all of that before considering a change done.
+CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. The Docker step is skipped on same-repo PRs into `main`, because `publish.yml` already builds the image there; a broken Dockerfile on those PRs shows up only as a failed `Publish image` check, so treat that check as blocking. Match all of that locally, including the `docker build`, before considering a change done.
 
 ### Running locally
 
