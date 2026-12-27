@@ -227,34 +227,12 @@ func load() ([]world, error) {
 	return ws, nil
 }
 
-// save replaces the manifest atomically (temp file + rename), so a crash or
-// full disk leaves the old file intact and load, which many handlers call
-// without holding mu, never sees a half-written one.
+// save replaces the manifest atomically, so a crash or full disk leaves the
+// old file intact and load, which many handlers call without holding mu,
+// never sees a half-written one.
 func save(ws []world) error {
-	mode := fs.FileMode(0o644)
-	if fi, err := os.Stat(worldsFile); err == nil {
-		mode = fi.Mode().Perm()
-	}
 	b, _ := json.MarshalIndent(ws, "", " ")
-	f, err := os.CreateTemp(filepath.Dir(worldsFile), ".worlds.json.tmp-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name()) // no-op once renamed
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Chmod(mode) // CreateTemp makes it 0600
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), worldsFile)
-	}
-	return err
+	return writeFileAtomic(worldsFile, b)
 }
 
 const (
