@@ -269,6 +269,46 @@ func stateError(w http.ResponseWriter, msg string, err error) {
 	http.Error(w, msg, 500)
 }
 
+// ---------- docker ----------
+
+// startDocker launches one docker CLI command; the returned wait blocks until
+// it exits. Every docker call in the panel goes through here. extraEnv is
+// added to the panel's own environment, and output on a nil stream is
+// discarded. A var so tests can stand in for docker: they must never reach
+// the real one, because real deployments use the same compose project.
+var startDocker = func(ctx context.Context, extraEnv []string, stdout, stderr io.Writer, args ...string) (wait func() error, err error) {
+	cmd := exec.CommandContext(ctx, "docker", args...)
+	if extraEnv != nil {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd.Wait, nil
+}
+
+func dockerRun(extraEnv []string, stdout, stderr io.Writer, args ...string) error {
+	wait, err := startDocker(context.Background(), extraEnv, stdout, stderr, args...)
+	if err != nil {
+		return err
+	}
+	return wait()
+}
+
+// dockerOutput returns stdout only; dockerCombined interleaves stderr.
+func dockerOutput(args ...string) ([]byte, error) {
+	var b bytes.Buffer
+	err := dockerRun(nil, &b, nil, args...)
+	return b.Bytes(), err
+}
+
+func dockerCombined(extraEnv []string, args ...string) ([]byte, error) {
+	var b bytes.Buffer
+	err := dockerRun(extraEnv, &b, &b, args...)
+	return b.Bytes(), err
+}
+
 // worldStatus reports the container state, refined for running worlds into
 // "starting" until Bedrock has logged readiness — the container is up ~30s
 // before anyone can actually join.
@@ -283,14 +323,14 @@ var versionRe = regexp.MustCompile(`Version:? v?(\d+\.\d+\.\d+(?:\.\d+)?)`)
 // stopped worlds — they run VERSION: LATEST, so whatever they logged last
 // time may no longer be what the next start downloads.
 func worldStatusVersion(name string) (status, version string) {
-	out, err := exec.Command("docker", "inspect", "-f",
-		"{{.State.Status}}|{{.State.StartedAt}}", "mc-"+name).Output()
+	out, err := dockerOutput("inspect", "-f",
+		"{{.State.Status}}|{{.State.StartedAt}}", "mc-"+name)
 	if err != nil {
 		return "stopped", ""
 	}
 	st, startedAt, _ := strings.Cut(strings.TrimSpace(string(out)), "|")
 	if st == "running" && startedAt != "" {
-		logs, _ := exec.Command("docker", "logs", "--since", startedAt, "mc-"+name).CombinedOutput()
+		logs, _ := dockerCombined(nil, "logs", "--since", startedAt, "mc-"+name)
 		if m := versionRe.FindSubmatch(logs); m != nil {
 			version = string(m[1])
 		}
@@ -308,8 +348,8 @@ func worldStatusVersion(name string) (status, version string) {
 // this next to the game status is what makes the panel honest. A var so
 // tests can stub it without docker.
 var sidecarWarn = func(name string) string {
-	out, err := exec.Command("docker", "inspect", "-f",
-		"{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}", "ts-"+name).Output()
+	out, err := dockerOutput("inspect", "-f",
+		"{{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}}", "ts-"+name)
 	if err != nil {
 		return "tailnet sidecar missing — press Restart"
 	}
@@ -324,7 +364,7 @@ var sidecarWarn = func(name string) string {
 			}
 		}
 	}
-	st, err := exec.Command("docker", "exec", "ts-"+name, "tailscale", "status", "--json", "--peers=false").Output()
+	st, err := dockerOutput("exec", "ts-"+name, "tailscale", "status", "--json", "--peers=false")
 	if err != nil {
 		return "tailnet sidecar not responding"
 	}
@@ -345,7 +385,7 @@ type dockerStat struct {
 // than one docker-stats process per world), keyed by world name.
 func dockerStats() map[string]dockerStat {
 	out := map[string]dockerStat{}
-	b, err := exec.Command("docker", "stats", "--no-stream", "--format", "{{json .}}").Output()
+	b, err := dockerOutput("stats", "--no-stream", "--format", "{{json .}}")
 	if err != nil {
 		return out
 	}
@@ -429,11 +469,7 @@ func regen() error {
 func compose(args ...string) { composeEnv(nil, args...) }
 
 func composeEnv(extraEnv []string, args ...string) {
-	cmd := exec.Command("docker", append([]string{"compose", "-p", project, "-f", composeFile}, args...)...)
-	if extraEnv != nil {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
-	out, err := cmd.CombinedOutput()
+	out, err := dockerCombined(extraEnv, append([]string{"compose", "-p", project, "-f", composeFile}, args...)...)
 	if err != nil {
 		s := string(out)
 		if len(s) > 500 {
@@ -467,7 +503,7 @@ func composeUpArgs(name string, force bool) {
 }
 
 func docker(args ...string) {
-	if err := exec.Command("docker", args...).Run(); err != nil {
+	if err := dockerRun(nil, nil, nil, args...); err != nil {
 		log.Printf("docker %v: %v", args, err)
 	}
 }
@@ -661,7 +697,7 @@ func seenPlayers(name string) map[string]string {
 	if b, err := os.ReadFile(rosterFile); err == nil {
 		json.Unmarshal(b, &roster)
 	}
-	logs, _ := exec.Command("docker", "logs", "mc-"+name).Output()
+	logs, _ := dockerOutput("logs", "mc-"+name)
 	for _, m := range playerRe.FindAllStringSubmatch(string(logs), -1) {
 		roster[m[2]] = strings.TrimSpace(m[1])
 	}
@@ -1398,7 +1434,7 @@ func ensureSidecar(name string) error {
 		os.MkdirAll(stateDir, 0o700)
 		own(stateDir)
 	}
-	if err := exec.Command("docker", "inspect", "ts-"+name).Run(); err != nil {
+	if err := dockerRun(nil, nil, nil, "inspect", "ts-"+name); err != nil {
 		if err := regen(); err != nil {
 			return err
 		}
@@ -1493,14 +1529,13 @@ func consoleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 
-	cmd := exec.CommandContext(r.Context(), "docker", "logs", "-f", "--tail", "200", "mc-"+name)
 	pr, pw := io.Pipe()
-	cmd.Stdout, cmd.Stderr = pw, pw
-	if err := cmd.Start(); err != nil {
+	wait, err := startDocker(r.Context(), nil, pw, pw, "logs", "-f", "--tail", "200", "mc-"+name)
+	if err != nil {
 		http.Error(w, "world not running", 502)
 		return
 	}
-	go func() { cmd.Wait(); pw.Close() }()
+	go func() { wait(); pw.Close() }()
 
 	w.WriteHeader(200)
 	flusher.Flush()
@@ -1516,7 +1551,7 @@ func consoleStream(w http.ResponseWriter, r *http.Request) {
 // send-command script (docker exec, not a shell — no injection risk from
 // the split args). A var so tests can stub it without a live container.
 var sendCommand = func(name string, args []string) error {
-	return exec.Command("docker", append([]string{"exec", "mc-" + name, "send-command"}, args...)...).Run()
+	return dockerRun(nil, nil, nil, append([]string{"exec", "mc-" + name, "send-command"}, args...)...)
 }
 
 func command(w http.ResponseWriter, r *http.Request) {
@@ -1559,12 +1594,16 @@ func gamerules(w world) [][2]string {
 
 var gameruleRetryDelay = 5 * time.Second
 
+// background runs work that outlives the request. A var so tests can run it
+// inline rather than leak goroutines into the next test.
+var background = func(f func()) { go f() }
+
 // applyGamerules pushes the world's toggles once the server is up. Async
 // because a booting world takes ~30s to accept console commands; gamerules
 // persist in the world save, so re-applying on every lifecycle event is
 // harmless and keeps the panel's checkboxes authoritative.
 func applyGamerules(name string) {
-	go func() {
+	background(func() {
 		for i := 0; i < 24; i++ { // up to ~2 minutes
 			if worldStatus(name) == "running" {
 				ws, err := load()
@@ -1585,7 +1624,7 @@ func applyGamerules(name string) {
 			}
 			time.Sleep(gameruleRetryDelay)
 		}
-	}()
+	})
 }
 
 // ---------- backups ----------

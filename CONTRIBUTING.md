@@ -65,19 +65,22 @@ A change isn't done until all of these pass. CI enforces every one of them.
 
 ## Testing conventions
 
-Tests live in `app/main_test.go` and run with **no Docker daemon present** —
-the `docker`/`docker compose` helpers are fire-and-forget (they log and move
-on), so most handler tests only assert on auth/validation status codes
-(403/400/302), not real container state. Don't add assertions that depend on a
-real `docker` call succeeding.
+Tests live in `app/main_test.go` and **never run the real `docker`**, whether or
+not it's installed; `TestMain` blocks it for the whole suite. The
+`docker`/`docker compose` helpers are fire-and-forget (they log and move on),
+so a failed call doesn't change the HTTP status. Assert on status codes
+(403/400/302) for auth/validation, and on the recorded `docker` arguments for
+what a handler does to containers.
 
-Two package-level `var` seams let tests stand in for the environment:
+Three package-level `var` seams let tests stand in for the environment:
 
 - **`requester`** — stub identity/role with the `as(login, role)` helper (restored via `t.Cleanup`).
 - **`sendCommand`** — stub the console `docker exec` call.
+- **`startDocker`** — every `docker` command goes through it. `stubDocker(t, reply)` installs a fake that returns your output and records the arguments in `calls`.
 
-`setupTest(t)` wires a fresh temp `DATA_DIR` and returns the router; `post()` /
-`get()` are thin `httptest` wrappers. Copy the shape of an existing test.
+`setupTest(t)` wires a fresh temp `DATA_DIR`, installs a fake `docker` with no
+containers, and returns the router; `post()` / `get()` are thin `httptest`
+wrappers. Copy the shape of an existing test.
 
 ## Architecture & conventions
 
