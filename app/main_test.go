@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -669,6 +670,194 @@ func TestBackRedirectValidation(t *testing.T) {
 			t.Fatalf("back=%q redirected to %q, want /", bad, loc)
 		}
 	}
+}
+
+// permWorld creates a world owned by the requester and returns the path of its
+// permissions.json, which doesn't exist yet.
+func permWorld(t *testing.T, mux http.Handler) string {
+	t.Helper()
+	as("kid@example.com", roleUser)
+	if c := post(mux, "/new", url.Values{"name": {"permworld"}}); c != 302 {
+		t.Fatalf("POST /new = %d, want 302", c)
+	}
+	return filepath.Join(dataDir, "permworld", "permissions.json")
+}
+
+func setLevel(mux http.Handler, xuid, level string) int {
+	return post(mux, "/permission/permworld", url.Values{"xuid": {xuid}, "level": {level}})
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestMissingPermissionsMeansEveryoneIsMember(t *testing.T) {
+	mux := setupTest(t)
+	path := permWorld(t, mux)
+	os.WriteFile(filepath.Join(dataDir, "permworld", "players_seen.json"), []byte(`{"11111":"Steve"}`), 0o644)
+
+	players, err := playersOf("permworld")
+	if err != nil || len(players) != 1 || players[0].Level != "member" {
+		t.Fatalf("playersOf with no file = %+v, %v; want Steve as member", players, err)
+	}
+	for _, s := range [][2]string{{"11111", "operator"}, {"22222", "visitor"}, {"11111", "member"}} {
+		if c := setLevel(mux, s[0], s[1]); c != 302 {
+			t.Fatalf("set %s to %s = %d, want 302", s[0], s[1], c)
+		}
+	}
+	ps, err := permissions("permworld")
+	if err != nil || len(ps) != 1 || ps["22222"] != "visitor" {
+		t.Fatalf("permissions = %v, %v; want only 22222 as visitor", ps, err)
+	}
+	if c := setLevel(mux, "22222", "member"); c != 302 {
+		t.Fatalf("clear last entry = %d, want 302", c)
+	}
+	if got := readFile(t, path); got != "[]" {
+		t.Fatalf("emptied file = %q, want []", got)
+	}
+}
+
+func TestDamagedPermissionsAreNeverOverwritten(t *testing.T) {
+	mux := setupTest(t)
+	path := permWorld(t, mux)
+	os.WriteFile(filepath.Join(dataDir, "permworld", "players_seen.json"), []byte(`{"11111":"Steve"}`), 0o644)
+	setLevel(mux, "11111", "operator")
+	setLevel(mux, "22222", "visitor")
+	good := readFile(t, path)
+
+	for name, damaged := range map[string]string{"truncated": good[:len(good)-3], "empty": ""} {
+		if err := os.WriteFile(path, []byte(damaged), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, level := range []string{"operator", "member"} {
+			req := httptest.NewRequest("POST", "/permission/permworld",
+				strings.NewReader(url.Values{"xuid": {"33333"}, "level": {level}}.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != 500 {
+				t.Errorf("%s: set %s = %d, want 500", name, level, rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), dataDir) {
+				t.Errorf("%s: response leaks a host path: %s", name, rec.Body)
+			}
+			if got := readFile(t, path); got != damaged {
+				t.Errorf("%s: file changed to %q, want %q", name, got, damaged)
+			}
+		}
+
+		if players, err := playersOf("permworld"); err == nil || len(players) != 1 || players[0].Level != "" {
+			t.Errorf("%s: playersOf = %+v, %v; want Steve with no level and an error", name, players, err)
+		}
+
+		// The page still renders, but doesn't claim to know anyone's level.
+		for _, rl := range []role{roleUser, roleReader} {
+			as("kid@example.com", rl)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest("GET", "/world/permworld", nil))
+			body := rec.Body.String()
+			if rec.Code != 200 || !strings.Contains(body, "permission levels are unknown") ||
+				!strings.Contains(body, "Steve") || strings.Contains(body, `action="/permission/`) {
+				t.Errorf("%s: %s view = %d, want 200 with a notice and no permission form:\n%s", name, rl, rec.Code, body)
+			}
+		}
+		as("kid@example.com", roleUser)
+	}
+}
+
+func TestUnreadablePermissionsAreNeverOverwritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	mux := setupTest(t)
+	path := permWorld(t, mux)
+	setLevel(mux, "11111", "operator")
+	before := readFile(t, path)
+
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if c := setLevel(mux, "22222", "visitor"); c != 500 {
+		t.Errorf("set with an unreadable file = %d, want 500", c)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, path); got != before {
+		t.Fatalf("file changed to %q, want %q", got, before)
+	}
+}
+
+func TestFailedPermissionWriteIsReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	mux := setupTest(t)
+	path := permWorld(t, mux)
+	setLevel(mux, "11111", "operator")
+	before := readFile(t, path)
+
+	dir := filepath.Dir(path)
+	os.Chmod(dir, 0o555)
+	t.Cleanup(func() { os.Chmod(dir, 0o775) })
+	if c := setLevel(mux, "22222", "visitor"); c != 500 {
+		t.Fatalf("set with an unwritable directory = %d, want 500", c)
+	}
+	if got := readFile(t, path); got != before {
+		t.Fatalf("file changed to %q, want %q", got, before)
+	}
+}
+
+func TestWriteFileAtomicKeepsOwnerAndMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "permissions.json")
+	check := func(content string, mode os.FileMode, uid, gid int) {
+		t.Helper()
+		if err := writeFileAtomic(path, []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, path); got != content {
+			t.Fatalf("content = %q, want %q", got, content)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		if fi.Mode().Perm() != mode || int(st.Uid) != uid || int(st.Gid) != gid {
+			t.Fatalf("mode %o owner %d:%d, want %o %d:%d", fi.Mode().Perm(), st.Uid, st.Gid, mode, uid, gid)
+		}
+		if left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".*.tmp-*")); len(left) != 0 {
+			t.Fatalf("temp files left behind: %v", left)
+		}
+	}
+
+	if err := writeFileAtomic(path, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := fi.Sys().(*syscall.Stat_t)
+	uid, gid := int(st.Uid), int(st.Gid)
+	check("first", 0o644, uid, gid)
+
+	// Only root can give a file away, so other users can only check the mode.
+	if os.Geteuid() == 0 {
+		uid, gid = 1000, 100
+		if err := os.Chown(path, uid, gid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(path, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	check("second", 0o660, uid, gid)
 }
 
 func TestCSRF(t *testing.T) {
