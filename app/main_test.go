@@ -662,6 +662,10 @@ func TestDamagedPermissionsAreNeverOverwritten(t *testing.T) {
 			}
 		}
 
+		if players, err := playersOf("permworld"); err == nil || len(players) != 1 || players[0].Level != "" {
+			t.Errorf("%s: playersOf = %+v, %v; want Steve with no level and an error", name, players, err)
+		}
+
 		// The page still renders, but doesn't claim to know anyone's level.
 		for _, rl := range []role{roleUser, roleReader} {
 			as("kid@example.com", rl)
@@ -674,6 +678,29 @@ func TestDamagedPermissionsAreNeverOverwritten(t *testing.T) {
 			}
 		}
 		as("kid@example.com", roleUser)
+	}
+}
+
+func TestUnreadablePermissionsAreNeverOverwritten(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	mux := setupTest(t)
+	path := permWorld(t, mux)
+	setLevel(mux, "11111", "operator")
+	before := readFile(t, path)
+
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if c := setLevel(mux, "22222", "visitor"); c != 500 {
+		t.Errorf("set with an unreadable file = %d, want 500", c)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, path); got != before {
+		t.Fatalf("file changed to %q, want %q", got, before)
 	}
 }
 
