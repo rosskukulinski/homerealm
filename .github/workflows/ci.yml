@@ -35,6 +35,12 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One runner per target: a cold instrumented build takes most of two
+    # minutes, so fuzzing them one after another overran three.
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzParsePlayers, FuzzComposeSeed, FuzzLoadManifest, FuzzCSRFSafe]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -45,9 +51,6 @@ jobs:
           cache-dependency-path: |
             app/go.sum
             .github/workflows/ci.yml
-      - name: Fuzz each target for 15s
+      - name: Fuzz for 15s
         working-directory: app
-        run: |
-          for target in FuzzParsePlayers FuzzComposeSeed FuzzLoadManifest FuzzCSRFSafe; do
-            go test -run '^$' -fuzz "^${target}\$" -fuzztime 15s .
-          done
+        run: go test -run '^$' -fuzz '^${{ matrix.target }}$' -fuzztime 15s .
