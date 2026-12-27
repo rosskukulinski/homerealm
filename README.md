@@ -256,11 +256,11 @@ LAN requests are read-only.
 - **Synology: containers crash-loop with permission errors** — DSM's ACLs
   can make POSIX modes lie. Fix ownership from *inside* a container:
   `docker run --rm -v /your/data:/d alpine chown -R <PUID>:<PGID> /d`
+- **Settings apply but nothing changes** — if you run compose by hand, use
+  the project name `-p homerealm-worlds`, or you'll orphan the containers.
 - **"permissions.json can't be read"** — that world's file is damaged or has a
   typo from a hand edit. The panel won't change any player's level until it's
   fixed. Repair the JSON, or delete the file to make everyone a member again.
-- **Settings apply but nothing changes** — if you run compose by hand, use
-  the project name `-p homerealm-worlds`, or you'll orphan the containers.
 - **Child account can't join anything** — enable "join multiplayer games"
   in Xbox family settings.
 
