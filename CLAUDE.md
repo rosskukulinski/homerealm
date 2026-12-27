@@ -21,7 +21,7 @@ go test -coverprofile=coverage.out ./... && go tool cover -func=coverage.out   #
 go run .                              # run locally (see "Running locally" below)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test` (with `-coverprofile`), `govulncheck`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. Match all of that before considering a change done. Coverage is informational, with no minimum: the job summary lists it per function, lowest first, and `coverage.out` is uploaded as the `coverage` artifact.
+CI (`.github/workflows/ci.yml`) has two independent jobs. `check` runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test` (with `-coverprofile`), then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. `govulncheck` runs the vulnerability scan (`go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...` from `app/`), and is the only job that also runs weekly on `main`. Match all of that before considering a change done. Coverage is informational, with no minimum: the job summary lists it per function, lowest first, and `coverage.out` is uploaded as the `coverage` artifact.
 
 ### Running locally
 

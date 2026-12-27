@@ -1,5 +1,5 @@
 # Dependabot opens PRs when updates (including security fixes) are available,
-# so pinned versions don't silently go stale. Paired with the govulncheck step
+# so pinned versions don't silently go stale. Paired with the govulncheck job
 # in CI (which fails the build on a reachable Go CVE) and GitHub's Dependabot
 # security alerts, this is how we hear about patches worth taking.
 version: 2
@@ -9,6 +9,10 @@ updates:
     directory: /app
     schedule:
       interval: weekly
+    # Include indirect modules: nearly everything here comes in through
+    # tailscale.com, and by default Dependabot only bumps direct ones.
+    allow:
+      - dependency-type: all
     groups:
       go-deps:
         patterns: ["*"]
