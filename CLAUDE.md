@@ -21,7 +21,7 @@ go test -run '^$' -fuzz '^FuzzName$' -fuzztime 15s .   # fuzz one target
 go run .                              # run locally (see "Running locally" below)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. A separate `fuzz` job runs each fuzz target for 15s. Match all of that before considering a change done.
+CI (`.github/workflows/ci.yml`) has three independent jobs. `check` runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. `govulncheck` runs the vulnerability scan (`go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...` from `app/`), and is the only job that also runs weekly on `main`. `fuzz` runs each fuzz target for 15s, one runner per target. Match all of that before considering a change done.
 
 ### Running locally
 
