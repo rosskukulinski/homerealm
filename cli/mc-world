@@ -13,6 +13,8 @@ case "${1:-help}" in
     curl -s "$API/api/worlds" | python3 -c '
 import json, sys
 ws = json.load(sys.stdin)
+if isinstance(ws, dict):  # {"error": ...} instead of the list
+    sys.exit("failed: " + ws.get("error", "unexpected response"))
 print("%-18s %-14s %-6s %-10s %-9s %s" % ("WORLD","TAILNET","PORT","MODE","DIFF","STATUS"))
 for w in ws:
     print("%-18s %-14s %-6s %-10s %-9s %s" % (w["name"], w.get("tailnet",""), w["port"], w["mode"], w["difficulty"], w["status"]))' ;;

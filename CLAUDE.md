@@ -45,7 +45,7 @@ docker build ./app \
 
 ### State and control flow
 
-- `worlds.json` (in `DATA_DIR`) is the only persistent record of what worlds exist — one `world` struct per world (name, port, mode, difficulty, owner, etc). `load()`/`save()` are the only accessors; nearly every mutating handler follows the same shape: `mu.Lock()` → `load()` → mutate → `save()` → `regen()` → `compose("up", "-d", ...)`.
+- `worlds.json` (in `DATA_DIR`) is the only persistent record of what worlds exist — one `world` struct per world (name, port, mode, difficulty, owner, etc). `load()`/`save()` are the only accessors; nearly every mutating handler follows the same shape: `mu.Lock()` → `load()` → mutate → `save()` → `regen()` → `compose("up", "-d", ...)`. All three return errors that handlers must report as a 500 (`stateError()`) and stop on: only a *missing* `worlds.json` means "no worlds", and treating a damaged one as empty would overwrite every world's record. `save()` is atomic (temp file + rename).
 - `regen()` rewrites a **generated** `docker-compose.yml` (also in `DATA_DIR`) from `worlds.json` — this file is never hand-edited, and its header says so. It defines compose project `homerealm-worlds`, a project entirely separate from the panel's own docker-compose.yml/project (recreating the panel container never touches world containers, and vice versa).
 - Player rosters and permissions are *not* in `worlds.json` — they're harvested from `docker logs mc-<name>` (regex on `"Player connected: ..."`) into per-world `players_seen.json`/`permissions.json` files under each world's own data directory.
 
@@ -57,7 +57,7 @@ The panel itself is *also* a tsnet node (joins the tailnet directly via the `tai
 
 ### Authorization has no accounts — it's derived per-request
 
-`requester(r) (login string, role)` resolves identity via `localClient.WhoIs(ctx, r.RemoteAddr)`. Three roles: `roleAdmin` (in `PANEL_ADMINS`, or everyone if that's empty), `roleUser` (any other identified tailnet login), `roleReader` (LAN listener, tagged nodes, or WhoIs failure — always read-only). `canManage(login, role, world)` is the one function that decides if a request may mutate a *specific* world (admin, or the owner). `authWorld()` is the standard guard at the top of every mutating per-world handler: 404 if the world doesn't exist, 403 if the caller can't manage it, otherwise returns the world.
+`requester(r) (login string, role)` resolves identity via `localClient.WhoIs(ctx, r.RemoteAddr)`. Three roles: `roleAdmin` (in `PANEL_ADMINS`, or everyone if that's empty), `roleUser` (any other identified tailnet login), `roleReader` (LAN listener, tagged nodes, or WhoIs failure — always read-only). `canManage(login, role, world)` is the one function that decides if a request may mutate a *specific* world (admin, or the owner). `authWorld()` is the standard guard at the top of every mutating per-world handler: it loads `worlds.json` itself, then 500 if that can't be read, 404 if the world doesn't exist, 403 if the caller can't manage it, otherwise returns the loaded list and the world.
 
 `requester` is a package-level `var`, not a plain function — that's deliberate, so tests can stub identity without a live tailnet (see Testing below). Never try to fake Tailscale identity by hitting a *running* server from a test or script; there's no way to do that short of a real tailnet connection.
 
