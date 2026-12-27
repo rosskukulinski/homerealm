@@ -47,7 +47,7 @@ docker build ./app \
 
 - `worlds.json` (in `DATA_DIR`) is the only persistent record of what worlds exist — one `world` struct per world (name, port, mode, difficulty, owner, etc). `load()`/`save()` are the only accessors; nearly every mutating handler follows the same shape: `mu.Lock()` → `load()` → mutate → `save()` → `regen()` → `compose("up", "-d", ...)`.
 - `regen()` rewrites a **generated** `docker-compose.yml` (also in `DATA_DIR`) from `worlds.json` — this file is never hand-edited, and its header says so. It defines compose project `homerealm-worlds`, a project entirely separate from the panel's own docker-compose.yml/project (recreating the panel container never touches world containers, and vice versa).
-- Player rosters and permissions are *not* in `worlds.json` — they're harvested from `docker logs mc-<name>` (regex on `"Player connected: ..."`) into per-world `players_seen.json`/`permissions.json` files under each world's own data directory.
+- Player rosters and permissions are *not* in `worlds.json` — they're harvested from `docker logs mc-<name>` (regex on `"Player connected: ..."`) into per-world `players_seen.json`/`permissions.json` files under each world's own data directory. `permissions()` treats only a *missing* file as "everyone is a member"; a damaged one is an error, and `POST /permission/{name}` returns 500 without writing. Write it with `writeFileAtomic()`, which keeps the owner and mode the game container needs.
 
 ### Every world is two containers, not one
 

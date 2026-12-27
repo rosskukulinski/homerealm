@@ -73,13 +73,14 @@
    <button class="btn primary" data-busy="Applying&#8230;">Apply (restarts world)</button>
   </form>
   <div class="sectionhead">Players</div>
+  {{if .PermsUnreadable}}<p class="meta">&#9888; This world's permissions.json can't be read, so permission levels are unknown and can't be changed. Repair or restore the file &mdash; details are in the panel log.</p>{{end}}
   {{if .Players}}<table class="players">{{$v := .}}{{range .Players}}<tr>
    <td><span class="pav">{{initial .Tag}}</span><b>{{.Tag}}</b></td>
-   <td><form method="post" action="/permission/{{$v.Name}}" style="display:inline">
+   <td>{{if $v.PermsUnreadable}}<span class="meta">unknown</span>{{else}}<form method="post" action="/permission/{{$v.Name}}" style="display:inline">
     <input type="hidden" name="back" value="{{$v.Back}}">
     <input type="hidden" name="xuid" value="{{.Xuid}}">
     <select name="level" aria-label="permission for {{.Tag}}">{{opts $v.Perms .Level}}</select>
-    <button class="btn" data-busy="&#8230;">Set</button></form></td>
+    <button class="btn" data-busy="&#8230;">Set</button></form>{{end}}</td>
   </tr>{{end}}</table>
   {{else}}<p class="meta">No one has joined yet &mdash; players appear here after their first visit.</p>{{end}}
   <div class="sectionhead">Backups</div>
@@ -104,9 +105,10 @@
   </details>
   {{else}}
   <div class="sectionhead">Players</div>
+  {{if .PermsUnreadable}}<p class="meta">&#9888; This world's permissions.json can't be read, so permission levels are unknown and can't be changed. Repair or restore the file &mdash; details are in the panel log.</p>{{end}}
   {{if .Players}}<table class="players">{{range .Players}}<tr>
    <td><span class="pav">{{initial .Tag}}</span><b>{{.Tag}}</b></td>
-   <td class="meta">{{.Level}}</td>
+   <td class="meta">{{or .Level "unknown"}}</td>
   </tr>{{end}}</table>
   {{else}}<p class="meta">No one has joined yet &mdash; players appear here after their first visit.</p>{{end}}
   {{end}}

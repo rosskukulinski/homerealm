@@ -30,6 +30,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
@@ -41,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"tailscale.com/client/local"
@@ -626,21 +628,78 @@ func seenPlayers(name string) map[string]string {
 	return roster
 }
 
-func permissions(name string) map[string]string {
-	var entries []struct{ Permission, Xuid string }
-	b, err := os.ReadFile(filepath.Join(dataDir, name, "permissions.json"))
-	if err != nil || json.Unmarshal(b, &entries) != nil {
-		return map[string]string{}
+// writeFileAtomic replaces path via a temp file + rename, so a crash or full
+// disk leaves the old file intact. An existing file keeps its mode and owner,
+// because game containers read some of these files as PUID:PGID; a new one is
+// 0644.
+func writeFileAtomic(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
 	}
+	defer os.Remove(f.Name()) // no-op once renamed
+	if err := fillTemp(f, path, b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// fillTemp writes b to f and gives it the owner and mode of the file at path.
+func fillTemp(f *os.File, path string, b []byte) error {
+	mode := fs.FileMode(0o644) // CreateTemp makes it 0600
+	fi, err := os.Stat(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err == nil {
+		mode = fi.Mode().Perm()
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			if err := f.Chown(int(st.Uid), int(st.Gid)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// permissions reads a world's non-default permission levels by xuid. Only a
+// missing file means "everyone is a member"; any other failure is an error,
+// because setPermission would otherwise overwrite every player's level.
+func permissions(name string) (map[string]string, error) {
+	path := filepath.Join(dataDir, name, "permissions.json")
 	out := map[string]string{}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var entries []struct{ Permission, Xuid string }
+	if err := json.Unmarshal(b, &entries); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
 	for _, e := range entries {
 		out[e.Xuid] = e.Permission
 	}
-	return out
+	return out, nil
 }
 
-func setPermission(name, xuid, level string) {
-	ps := permissions(name)
+func setPermission(name, xuid, level string) error {
+	ps, err := permissions(name)
+	if err != nil {
+		return err
+	}
 	if level == "member" {
 		delete(ps, xuid)
 	} else {
@@ -650,16 +709,16 @@ func setPermission(name, xuid, level string) {
 		Permission string `json:"permission"`
 		Xuid       string `json:"xuid"`
 	}
-	var entries []entry
+	entries := []entry{}
 	for k, v := range ps {
 		entries = append(entries, entry{v, k})
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Xuid < entries[j].Xuid })
-	if entries == nil {
-		entries = []entry{}
+	b, err := json.MarshalIndent(entries, "", " ")
+	if err != nil {
+		return err
 	}
-	b, _ := json.MarshalIndent(entries, "", " ")
-	os.WriteFile(filepath.Join(dataDir, name, "permissions.json"), b, 0o644)
+	return writeFileAtomic(filepath.Join(dataDir, name, "permissions.json"), b)
 }
 
 // ---------- HTML ----------
@@ -703,6 +762,7 @@ type worldView struct {
 	Strip              template.CSS // per-world terrain banner gradient
 	HomeAuto           bool         // discovery: appears under LAN Games
 	Players            []playerView
+	PermsUnreadable    bool // permissions.json is damaged: levels are unknown
 	CanManage          bool
 	CPU, Mem           string // live docker-stats snapshot; empty when not running
 	TailscaleIP        string // the world's own tailnet IP; empty until it's joined
@@ -903,12 +963,15 @@ func orDash(s string) string {
 	return s
 }
 
-func playersOf(name string) []playerView {
-	roster, ps := seenPlayers(name), permissions(name)
+// playersOf lists everyone who has joined, with their level. If the levels
+// can't be read, it returns the players with an empty Level and the error.
+func playersOf(name string) ([]playerView, error) {
+	roster := seenPlayers(name)
+	ps, err := permissions(name)
 	var out []playerView
 	for xuid, tag := range roster {
 		level := ps[xuid]
-		if level == "" {
+		if level == "" && err == nil {
 			level = "member"
 		}
 		out = append(out, playerView{Xuid: xuid, Tag: tag, Level: level})
@@ -916,7 +979,7 @@ func playersOf(name string) []playerView {
 	sort.Slice(out, func(i, j int) bool {
 		return strings.ToLower(out[i].Tag) < strings.ToLower(out[j].Tag)
 	})
-	return out
+	return out, err
 }
 
 // sortWorlds orders live worlds above stopped ones (what a big list is
@@ -989,7 +1052,11 @@ func worldDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	login, rl := requester(r)
 	wv := buildWorldView(*wd, login, rl, dockerStats()[name], tailscalePeers(r.Context())["mc-"+name])
-	wv.Players = playersOf(name)
+	players, err := playersOf(name)
+	if err != nil {
+		log.Printf("permissions on %s: %v", name, err)
+	}
+	wv.Players, wv.PermsUnreadable = players, err != nil
 	view := worldPageView{worldView: wv,
 		Modes: modes, Diffs: diffs, Perms: perms, Bools: []string{"false", "true"},
 		Version: appVersion, Build: buildLabel(), Identity: login, Role: rl.String(),
@@ -1187,7 +1254,12 @@ func permission(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad value", 400)
 		return
 	}
-	setPermission(name, xuid, level)
+	if err := setPermission(name, xuid, level); err != nil {
+		// The cause goes only to the log: it contains host paths.
+		log.Printf("set permission on %s: %v", name, err)
+		http.Error(w, "permissions.json couldn't be read or saved, so no permission was changed — details in the panel log", 500)
+		return
+	}
 	docker("restart", "mc-"+name)
 	back(w, r)
 }
