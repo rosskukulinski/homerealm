@@ -1272,6 +1272,47 @@ func TestSaveKeepsFileMode(t *testing.T) {
 	check(0o640) // existing file
 }
 
+func TestSaveKeepsFileOwner(t *testing.T) {
+	setupTest(t)
+	if err := save([]world{{Name: "w"}}); err != nil {
+		t.Fatal(err)
+	}
+	owner := func() (uid, gid int) {
+		t.Helper()
+		fi, err := os.Stat(worldsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := fi.Sys().(*syscall.Stat_t)
+		return int(st.Uid), int(st.Gid)
+	}
+	uid, gid := owner()
+	changed := false
+	if os.Geteuid() == 0 {
+		uid, gid = 1000, 100
+		changed = os.Chown(worldsFile, uid, gid) == nil
+	} else {
+		// Only root can give a file away, but anyone can move their own file
+		// to another group they belong to.
+		groups, _ := os.Getgroups()
+		for _, g := range groups {
+			if g != gid && os.Chown(worldsFile, -1, g) == nil {
+				gid, changed = g, true
+				break
+			}
+		}
+	}
+	if !changed {
+		t.Skip("no other owner or group available to give the file")
+	}
+	if err := save([]world{{Name: "w2"}}); err != nil {
+		t.Fatal(err)
+	}
+	if u, g := owner(); u != uid || g != gid {
+		t.Fatalf("owner = %d:%d after save, want %d:%d", u, g, uid, gid)
+	}
+}
+
 func TestFailedSaveIsReported(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
