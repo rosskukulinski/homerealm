@@ -8,7 +8,8 @@
 </header>
 {{if .IsReader}}<div class="notice">&#128274; <b>Read-only view.</b> You&#8217;re not signed in via
 Tailscale &mdash; open the panel from a Tailscale device to create or manage worlds.</div>{{end}}
-{{if not .HasWorlds}}<div class="empty"><div class="bigmoji">&#9968;</div>
+{{if .LoadError}}<div class="notice">&#9888; <b>Your worlds can&#8217;t be listed.</b> {{.LoadError}}</div>
+{{else if not .HasWorlds}}<div class="empty"><div class="bigmoji">&#9968;</div>
 <p><b>No worlds yet.</b><br>Tap <b>&#65291; New world</b> to create the first one &mdash; it&#8217;ll be on your tailnet in about 30 seconds.</p></div>{{end}}
 {{if .ShowFilter}}<input type="search" id="worldfilter" placeholder="Filter worlds&#8230;" aria-label="filter worlds by name" autocomplete="off">{{end}}
 {{range .Sections}}{{if .Title}}<h2>{{.Title}}</h2>{{end}}
