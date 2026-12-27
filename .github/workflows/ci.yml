@@ -19,7 +19,34 @@ jobs:
           test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
           go vet ./...
           go build ./...
-          go test ./...
+          go test -coverprofile=coverage.out ./...
+      # Informational only: there's no minimum threshold. These run before
+      # govulncheck so a newly published CVE doesn't hide a PR's coverage.
+      - name: Coverage summary
+        working-directory: app
+        run: |
+          # Total comes from the profile itself so it matches what `go test`
+          # prints; `cover -func` leaves function literals held in package-level
+          # vars out of both its table and its total.
+          total=$(awk 'NR > 1 { all += $2; if ($3 > 0) hit += $2 }
+            END { printf "%.1f%%", all ? 100 * hit / all : 0 }' coverage.out)
+          go tool cover -func=coverage.out > "$RUNNER_TEMP/coverage-func.txt"
+          {
+            echo "## Test coverage: $total of statements"
+            echo
+            echo "| Coverage | Function | Location |"
+            echo "|---:|---|---|"
+            awk -v mod="$(go list -m)/" '$1 != "total:" {
+              sub(/:$/, "", $1); sub(mod, "", $1)
+              printf "| %s | `%s` | %s |\n", $3, $2, $1
+            }' "$RUNNER_TEMP/coverage-func.txt" | sort -s -t '|' -k2,2n
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: app/coverage.out
+          if-no-files-found: error
       - name: Vulnerability scan (govulncheck)
         working-directory: app
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...

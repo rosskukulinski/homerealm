@@ -17,10 +17,11 @@ go vet ./...                          # static checks
 gofmt -l .                            # list unformatted files (should be empty); gofmt -w . to fix
 go test ./...                         # full test suite
 go test ./... -run TestName -v        # single test, verbose
+go test -coverprofile=coverage.out ./... && go tool cover -func=coverage.out   # per-function coverage
 go run .                              # run locally (see "Running locally" below)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. Match all of that before considering a change done.
+CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test` (with `-coverprofile`), `govulncheck`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. Match all of that before considering a change done. Coverage is informational, with no minimum: the job summary lists it per function, lowest first, and `coverage.out` is uploaded as the `coverage` artifact.
 
 ### Running locally
 

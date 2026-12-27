@@ -63,6 +63,18 @@ docker build ./app                                       # must build clean
 
 A change isn't done until all of these pass. CI enforces every one of them.
 
+To see which functions your tests reach, from `app/`:
+
+```bash
+go test -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out          # per function; -html= for line by line
+```
+
+CI puts the same per-function figures in the job summary, lowest first, and
+uploads `coverage.out` as the `coverage` artifact. There's no minimum, but new
+code showing up at 0% is a good hint that it needs a test. Some handlers shell
+out to `docker`, so expect slightly lower figures on a machine without it.
+
 ## Testing conventions
 
 Tests live in `app/main_test.go` and run with **no Docker daemon present** —
