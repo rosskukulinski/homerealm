@@ -26,6 +26,10 @@ cd .. && shellcheck setup.sh cli/mc-world               # if you touched shell
 docker build ./app                                      # if you touched the build/Dockerfile
 ```
 
+On same-repo PRs into `main`, CI skips its Docker build because the
+`Publish image` workflow already builds the image. Treat a failed
+`Publish image` check as blocking.
+
 ## Things to get right (the common traps)
 
 - **Module root is `app/`, not the repo root.** All Go tooling runs there.

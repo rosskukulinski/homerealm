@@ -61,7 +61,10 @@ shellcheck setup.sh cli/mc-world
 docker build ./app                                       # must build clean
 ```
 
-A change isn't done until all of these pass. CI enforces every one of them.
+A change isn't done until all of these pass. CI enforces every one of them. For
+PRs into `main` from a branch in this repo, the image is built by the
+`Publish image` check instead of the `CI` one, so both must be green. Fork PRs
+get the Docker build in `CI`. Run `docker build` locally either way.
 
 To see which functions your tests reach, from `app/`:
 
