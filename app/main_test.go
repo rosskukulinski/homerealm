@@ -9,14 +9,93 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
+var realStartDocker = startDocker
+
+// TestMain cuts the whole suite off from the machine it runs on: no docker,
+// no outside requests, and no goroutines that outlive the test that started
+// them. Everything here holds even for a test that skips setupTest.
+func TestMain(m *testing.M) {
+	startDocker = func(context.Context, []string, io.Writer, io.Writer, ...string) (func() error, error) {
+		return nil, errors.New("docker is disabled in tests; use stubDocker")
+	}
+	bedrockLinksURL = "http://127.0.0.1:1" // nothing listens here
+	tsAuthKey, tsOAuthID, tsOAuthSecret = "", "", ""
+	background = func(f func()) { f() }
+	gameruleRetryDelay = 0
+	os.Exit(m.Run())
+}
+
+// fakeDocker stands in for the docker CLI, recording every command.
+type fakeDocker struct {
+	mu    sync.Mutex
+	calls []string   // arguments joined with spaces
+	envs  [][]string // extraEnv of the matching call
+}
+
+// stubDocker replaces docker until the test ends. reply maps a command to its
+// output and exit error; exec.ErrNotFound means docker couldn't be launched.
+func stubDocker(t *testing.T, reply func(cmd string) (string, error)) *fakeDocker {
+	t.Helper()
+	d := &fakeDocker{}
+	orig := startDocker
+	t.Cleanup(func() { startDocker = orig })
+	startDocker = func(_ context.Context, env []string, stdout, _ io.Writer, args ...string) (func() error, error) {
+		cmd := strings.Join(args, " ")
+		d.mu.Lock()
+		d.calls, d.envs = append(d.calls, cmd), append(d.envs, env)
+		d.mu.Unlock()
+		out, err := reply(cmd)
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, err
+		}
+		// Written from wait, not here: the console reads from an unbuffered
+		// pipe that has no reader until the command has started.
+		return func() error {
+			if stdout != nil {
+				io.WriteString(stdout, out)
+			}
+			return err
+		}, nil
+	}
+	return d
+}
+
+// noContainers is docker with nothing created: lookups fail, the rest works.
+func noContainers(cmd string) (string, error) {
+	verb, _, _ := strings.Cut(cmd, " ")
+	if slices.Contains([]string{"inspect", "logs", "exec"}, verb) {
+		return "", errors.New("exit status 1")
+	}
+	return "", nil
+}
+
+// healthyWorlds is docker with every world up, joinable and on the tailnet.
+func healthyWorlds(cmd string) (string, error) {
+	switch {
+	case strings.HasPrefix(cmd, "inspect -f {{.State.Status}}|{{.RestartCount}}"):
+		return "running|0|2026-01-01T00:00:00Z\n", nil
+	case strings.HasPrefix(cmd, "inspect -f"):
+		return "running|2026-01-01T00:00:00Z\n", nil
+	case strings.HasPrefix(cmd, "logs"):
+		return "Version: 1.26.45.01\nServer started.\n", nil
+	case strings.Contains(cmd, "tailscale status"):
+		return `{"BackendState":"Running"}`, nil
+	}
+	return "", nil
+}
+
 func setupTest(t *testing.T) http.Handler {
 	t.Helper()
+	stubDocker(t, noContainers)
 	dir := t.TempDir()
 	dataDir = dir
 	worldsFile = filepath.Join(dir, "worlds.json")
@@ -654,5 +733,171 @@ func TestAPIWorldsFieldGating(t *testing.T) {
 	}
 	if strings.Contains(authed, `"seed"`) || strings.Contains(authed, "sup3rseed") {
 		t.Fatalf("seed must never be exposed via the API:\n%s", authed)
+	}
+}
+
+// The docker commands ensureSidecar and applyGamerules issue for world "w".
+const (
+	sidecarExists = "inspect ts-w"
+	sidecarState  = "inspect -f {{.State.Status}}|{{.RestartCount}}|{{.State.StartedAt}} ts-w"
+	sidecarLogin  = "exec ts-w tailscale status --json --peers=false"
+	worldState    = "inspect -f {{.State.Status}}|{{.State.StartedAt}} mc-w"
+	worldLogs     = "logs --since 2026-01-01T00:00:00Z mc-w"
+)
+
+func composeUpCmd() string {
+	return "compose -p homerealm-worlds -f " + composeFile + " up -d ts-w mc-w"
+}
+
+func wantCalls(t *testing.T, d *fakeDocker, want ...string) {
+	t.Helper()
+	if !slices.Equal(d.calls, want) {
+		t.Fatalf("docker calls:\n  %s\nwant:\n  %s",
+			strings.Join(d.calls, "\n  "), strings.Join(want, "\n  "))
+	}
+}
+
+func TestEnsureSidecar(t *testing.T) {
+	loggedOut := func(cmd string) (string, error) {
+		if cmd == sidecarLogin {
+			return `{"BackendState":"NeedsLogin"}`, nil
+		}
+		return healthyWorlds(cmd)
+	}
+	for _, c := range []struct {
+		name    string
+		reply   func(string) (string, error)
+		authKey string
+		checks  []string
+		heals   bool
+	}{
+		{"missing sidecar is created", noContainers, "", []string{sidecarExists}, true},
+		{"healthy sidecar is left alone", healthyWorlds, "tskey", []string{sidecarExists, sidecarState, sidecarLogin}, false},
+		{"logged-out sidecar is recreated", loggedOut, "tskey", []string{sidecarExists, sidecarState, sidecarLogin}, true},
+		{"logged-out sidecar without a key source is left alone", loggedOut, "", []string{sidecarExists, sidecarState, sidecarLogin}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setupTest(t)
+			save([]world{defaultWorld("w", 19132, "", "survival")})
+			tsAuthKey = c.authKey
+			t.Cleanup(func() { tsAuthKey = "" })
+			d := stubDocker(t, c.reply)
+
+			ensureSidecar("w")
+
+			want := c.checks
+			if c.heals {
+				want = append(want, composeUpCmd())
+			}
+			wantCalls(t, d, want...)
+			if _, err := os.Stat(filepath.Join(tsStateRoot, "w")); err != nil {
+				t.Fatalf("sidecar state dir: %v", err)
+			}
+			b, _ := os.ReadFile(composeFile)
+			if got := strings.Contains(string(b), "container_name: ts-w"); got != c.heals {
+				t.Fatalf("compose file defines the sidecar = %v, want %v", got, c.heals)
+			}
+		})
+	}
+}
+
+// A minted key must reach compose through the environment, never the arguments.
+func TestEnsureSidecarMintedKey(t *testing.T) {
+	setupTest(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"access_token":"tok","key":"tskey-minted"}`))
+	}))
+	defer srv.Close()
+	origBase := tsAPIBase
+	t.Cleanup(func() { tsAPIBase, tsOAuthID, tsOAuthSecret = origBase, "", "" })
+	tsAPIBase, tsOAuthID, tsOAuthSecret = srv.URL, "cid", "csecret"
+	d := stubDocker(t, noContainers)
+
+	ensureSidecar("w")
+
+	wantCalls(t, d, sidecarExists, composeUpCmd())
+	if got := d.envs[1]; !slices.Equal(got, []string{"TS_AUTHKEY=tskey-minted"}) {
+		t.Fatalf("compose extra env = %v", got)
+	}
+}
+
+func TestStartRestart(t *testing.T) {
+	for path, lifecycle := range map[string]string{
+		"/start/w":   "start ts-w mc-w",
+		"/restart/w": "restart mc-w",
+	} {
+		t.Run(path, func(t *testing.T) {
+			mux := setupTest(t)
+			wd := defaultWorld("w", 19132, "", "survival")
+			wd.Owner, wd.KeepInv = "kid@example.com", true
+			save([]world{wd})
+			d := stubDocker(t, healthyWorlds)
+
+			as("cousin@example.com", roleUser)
+			if c := post(mux, path, nil); c != 403 {
+				t.Fatalf("other user = %d, want 403", c)
+			}
+			wantCalls(t, d) // a refused request must not touch docker
+
+			as("kid@example.com", roleUser)
+			if c := post(mux, path, nil); c != 302 {
+				t.Fatalf("owner = %d, want 302", c)
+			}
+			wantCalls(t, d, sidecarExists, sidecarState, sidecarLogin,
+				lifecycle, worldState, worldLogs,
+				"exec mc-w send-command gamerule playersleepingpercentage 100",
+				"exec mc-w send-command gamerule keepinventory true",
+				"exec mc-w send-command gamerule mobgriefing true",
+				"exec mc-w send-command gamerule showcoordinates false")
+		})
+	}
+}
+
+func TestConsoleStream(t *testing.T) {
+	mux := setupTest(t)
+	as("kid@example.com", roleUser)
+	save([]world{{Name: "w", Owner: "kid@example.com"}})
+
+	d := stubDocker(t, func(string) (string, error) { return "one\r\ntwo\n", nil })
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/console/w", nil))
+	if got := rec.Body.String(); rec.Code != 200 || got != "data: one\n\ndata: two\n\n" {
+		t.Fatalf("console = %d %q", rec.Code, got)
+	}
+	wantCalls(t, d, "logs -f --tail 200 mc-w")
+
+	stubDocker(t, func(string) (string, error) { return "", exec.ErrNotFound })
+	if c := get(mux, "/console/w"); c != 502 {
+		t.Fatalf("console without docker = %d, want 502", c)
+	}
+}
+
+// TestStartDocker runs the real launcher against a script named docker, with
+// PATH holding nothing else, so an installed docker can't be picked up.
+func TestStartDocker(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\necho \"$# $2 $HR_INHERITED $TS_AUTHKEY\"\necho oops >&2\nexit 3\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("HR_INHERITED", "inherited")
+	t.Setenv("TS_AUTHKEY", "static")
+	orig := startDocker
+	t.Cleanup(func() { startDocker = orig })
+	startDocker = realStartDocker
+
+	out, err := dockerOutput("a", "b c")
+	if string(out) != "2 b c inherited static\n" || err == nil || err.Error() != "exit status 3" {
+		t.Fatalf("dockerOutput = %q, %v", out, err)
+	}
+	out, err = dockerCombined([]string{"TS_AUTHKEY=minted"}, "a", "b c")
+	if string(out) != "2 b c inherited minted\noops\n" || err == nil {
+		t.Fatalf("dockerCombined = %q, %v", out, err)
+	}
+
+	t.Setenv("PATH", t.TempDir())
+	if err := dockerRun(nil, nil, nil, "ps"); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("missing docker = %v, want exec.ErrNotFound", err)
 	}
 }

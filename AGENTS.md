@@ -30,7 +30,7 @@ docker build ./app                                      # if you touched the bui
 - **Module root is `app/`, not the repo root.** All Go tooling runs there.
 - **No new frameworks.** Vanilla `net/http`, `html/template`, and plain JS. Don't add a web framework, ORM, or JS build step.
 - **Auth is derived per request** from Tailscale identity — there are no accounts. `authWorld()` guards every mutating per-world handler. Don't invent a session/cookie layer.
-- **Tests run with no Docker daemon.** The `docker`/`docker compose` helpers are fire-and-forget. Stub the `requester` and `sendCommand` package-level `var` seams instead of expecting real containers. Never fake Tailscale identity against a running server.
+- **Tests never run the real `docker`.** Every docker call goes through the `startDocker` package-level `var`; don't call `exec.Command("docker", ...)` directly. In tests, use `stubDocker` to fake replies and check arguments, and stub `requester` and `sendCommand` the same way. Never fake Tailscale identity against a running server.
 - **Templates come in pairs.** `base.tmpl` + `list.tmpl` render the list page; `base.tmpl` + `world.tmpl` render the detail page. Read both files of a pair together — neither is complete alone.
 - **`html/template` escaping is a security control**, not a formatting nicety. Never assemble HTML by concatenation.
 - **Security-sensitive by nature** — the panel drives the Docker daemon and authorizes by network identity. When in doubt about an auth, injection, or CSRF question, prefer the conservative choice and call it out. See [SECURITY.md](SECURITY.md).
