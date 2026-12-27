@@ -256,6 +256,11 @@ LAN requests are read-only.
 - **Synology: containers crash-loop with permission errors** — DSM's ACLs
   can make POSIX modes lie. Fix ownership from *inside* a container:
   `docker run --rm -v /your/data:/d alpine chown -R <PUID>:<PGID> /d`
+- **"worlds.json can't be read"** — the file is damaged or has a typo from a
+  hand edit; `docker logs homerealm` shows the parse error. The panel changes
+  nothing until it's fixed, and your world data is untouched. Repair the JSON
+  or restore the file from your own backup. The generated `docker-compose.yml` next
+  to it still has each world's port and most settings, but not its owner.
 - **Settings apply but nothing changes** — if you run compose by hand, use
   the project name `-p homerealm-worlds`, or you'll orphan the containers.
 - **Child account can't join anything** — enable "join multiplayer games"
