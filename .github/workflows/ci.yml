@@ -56,6 +56,14 @@ jobs:
           sudo apt-get install -y shellcheck
           shellcheck setup.sh cli/mc-world
       - name: Docker build
+        # publish.yml already builds this image (amd64 + arm64, cached) for
+        # same-repo PRs into main, so only build here when it won't: pushes to
+        # main, fork PRs, and PRs into other branches. Keep in sync with the
+        # triggers and job condition in publish.yml.
+        if: >-
+          github.event_name == 'push' ||
+          github.event.pull_request.head.repo.full_name != github.repository ||
+          github.base_ref != 'main'
         run: docker build ./app -t homerealm-test
 
   # Separate from `check` so a newly published advisory shows up as its own red
