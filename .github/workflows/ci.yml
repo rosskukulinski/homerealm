@@ -3,9 +3,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Weekly, vulnerability scan only: new advisories get published against
+    # code that hasn't changed. Scheduled runs always use the default branch.
+    - cron: "23 9 * * 1"
 
 jobs:
   check:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,9 +25,6 @@ jobs:
           go vet ./...
           go build ./...
           go test ./...
-      - name: Vulnerability scan (govulncheck)
-        working-directory: app
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
       - name: Shell lint
         run: |
           sudo apt-get install -y shellcheck
@@ -37,3 +39,19 @@ jobs:
           github.event.pull_request.head.repo.full_name != github.repository ||
           github.base_ref != 'main'
         run: docker build ./app -t homerealm-test
+
+  # Separate from `check` so a newly published advisory shows up as its own red
+  # check and doesn't stop the shell lint or Docker build from running.
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/go.mod
+          # Both jobs would share one cache key; leave the cache to `check` so
+          # it always holds the build and test output.
+          cache: false
+      - name: Vulnerability scan (govulncheck)
+        working-directory: app
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
