@@ -19,12 +19,12 @@ print("%-18s %-14s %-6s %-10s %-9s %s" % ("WORLD","TAILNET","PORT","MODE","DIFF"
 for w in ws:
     print("%-18s %-14s %-6s %-10s %-9s %s" % (w["name"], w.get("tailnet",""), w["port"], w["mode"], w["difficulty"], w["status"]))' ;;
   new)
-    curl -s -o /dev/null -w "%{http_code}\n" -X POST \
-      -d "name=${2:?name required}&mode=${3:-survival}" "$API/new" | grep -q 302 \
+    code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+      -d "name=${2:?name required}&mode=${3:-survival}" "$API/new") && [ "$code" = 302 ] \
       && echo "world '$2' starting (see panel for port)" || echo "failed (exists? bad name?)" ;;
   start|stop|restart|delete)
     cmd=$1; name=${2:?name required}
-    curl -s -o /dev/null -w "%{http_code}\n" -X POST "$API/$cmd/$name" | grep -q 302 \
+    code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$API/$cmd/$name") && [ "$code" = 302 ] \
       && echo "$cmd $name: ok" || echo "$cmd $name: failed" ;;
   *) grep '^#   ' "$0" | sed 's/^#   //' ;;
 esac
