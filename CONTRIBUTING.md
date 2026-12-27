@@ -65,9 +65,9 @@ A change isn't done until all of these pass. CI enforces every one of them.
 
 ## Testing conventions
 
-Tests live in `app/main_test.go` and run with **no Docker daemon present** —
-the `docker`/`docker compose` helpers are fire-and-forget (they log and move
-on), so most handler tests only assert on auth/validation status codes
+Tests live in `app/main_test.go` (fuzz targets in `app/fuzz_test.go`) and run
+with **no Docker daemon present** — the `docker`/`docker compose` helpers are
+fire-and-forget (they log and move on), so most handler tests only assert on auth/validation status codes
 (403/400/302), not real container state. Don't add assertions that depend on a
 real `docker` call succeeding.
 
@@ -78,6 +78,16 @@ Two package-level `var` seams let tests stand in for the environment:
 
 `setupTest(t)` wires a fresh temp `DATA_DIR` and returns the router; `post()` /
 `get()` are thin `httptest` wrappers. Copy the shape of an existing test.
+
+Fuzz targets' seed inputs run with every `go test`, and a separate CI job fuzzes
+each target for 15 s. To fuzz one yourself, from `app/`:
+
+```bash
+go test -run '^$' -fuzz '^FuzzParsePlayers$' -fuzztime 15s .
+```
+
+If it fails, Go saves the input under `app/testdata/fuzz/` — commit that file
+with the fix. A failure can be an old bug your PR didn't cause; say so in the PR.
 
 ## Architecture & conventions
 

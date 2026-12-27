@@ -29,3 +29,25 @@ jobs:
           shellcheck setup.sh cli/mc-world
       - name: Docker build
         run: docker build ./app -t homerealm-test
+
+  # Its own job so a failure here is visibly "fuzzing found something" —
+  # possibly an old bug the PR didn't cause — and not a broken build.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/go.mod
+          # Hashing this file too gives the job a different cache key from
+          # check's, so its fuzz-instrumented build gets cached as well.
+          cache-dependency-path: |
+            app/go.sum
+            .github/workflows/ci.yml
+      - name: Fuzz each target for 15s
+        working-directory: app
+        run: |
+          for target in FuzzParsePlayers FuzzComposeSeed FuzzLoadManifest FuzzCSRFSafe; do
+            go test -run '^$' -fuzz "^${target}\$" -fuzztime 15s .
+          done

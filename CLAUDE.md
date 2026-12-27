@@ -17,10 +17,11 @@ go vet ./...                          # static checks
 gofmt -l .                            # list unformatted files (should be empty); gofmt -w . to fix
 go test ./...                         # full test suite
 go test ./... -run TestName -v        # single test, verbose
+go test -run '^$' -fuzz '^FuzzName$' -fuzztime 15s .   # fuzz one target
 go run .                              # run locally (see "Running locally" below)
 ```
 
-CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. Match all of that before considering a change done.
+CI (`.github/workflows/ci.yml`) runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test`, then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. A separate `fuzz` job runs each fuzz target for 15s. Match all of that before considering a change done.
 
 ### Running locally
 
@@ -72,3 +73,5 @@ No JS framework — vanilla JS throughout. Live status/CPU-RAM refresh is a 5s `
 `main_test.go`'s `setupTest(t)` wires a fresh temp `DATA_DIR` and returns `routes()`; `as(login, role)` stubs `requester` for the duration of the test (restored via `t.Cleanup`); `post()`/`get()` are thin `httptest` wrappers returning just the status code (write a raw `httptest.NewRequest`/`NewRecorder` directly, as `TestWorldDetailOwnerView` does, when you need the response body). `sendCommand` (the `docker exec ... send-command` call) is stubbed the same way as `requester` for tests that need to assert on console-command behavior without a real container.
 
 Handlers that only shell out to `docker`/`docker compose` and don't check the result (`docker()`, `compose()` helpers) are deliberately fire-and-forget — they log and move on, never fail the HTTP request. This means most handler tests only need to assert on auth/validation status codes (403/400/302), not on real container state; `go test` runs fine with no Docker daemon present at all. Don't add an assertion that depends on a real `docker` call succeeding or failing in a specific way — stub the relevant seam (`sendCommand`, `requester`) instead, or the test will be flaky depending on the environment's Docker install.
+
+`fuzz_test.go` holds native Go fuzz targets for input the panel doesn't control (container logs, `worlds.json`, form values, the `Origin` header). Their `f.Add` seeds run in every plain `go test`; the CI `fuzz` job lists targets by name, so add new ones there too. When fuzzing fails, Go writes the input to `app/testdata/fuzz/` — commit it with the fix as a regression case. Targets must not reach `docker` or the network.
