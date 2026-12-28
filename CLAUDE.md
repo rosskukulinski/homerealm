@@ -19,10 +19,17 @@ go test ./...                         # full test suite
 go test ./... -run TestName -v        # single test, verbose
 go test -coverprofile=coverage.out ./... && go tool cover -func=coverage.out   # per-function coverage
 go test -run '^$' -fuzz '^FuzzName$' -fuzztime 15s .   # fuzz one target
+GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...   # as CI runs it; 0 reachable
 go run .                              # run locally (see "Running locally" below)
 ```
 
 CI (`.github/workflows/ci.yml`) has three independent jobs. `check` runs exactly: `gofmt -l .` (must be empty), `go vet`, `go build`, `go test` (with `-coverprofile`), then `shellcheck setup.sh cli/mc-world`, then a plain `docker build ./app`. The Docker step is skipped on same-repo PRs into `main`, because `publish.yml` already builds the image there; a broken Dockerfile on those PRs shows up only as a failed `Publish image` check, so treat that check as blocking. `govulncheck` runs the vulnerability scan (`go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...` from `app/`), and is the only job that also runs weekly on `main`. `fuzz` runs each fuzz target for 15s, one runner per target. Match all of that locally, including the `docker build`, before considering a change done. Coverage is informational, with no minimum: the job summary lists it per function, lowest first, and `coverage.out` is uploaded as the `coverage` artifact.
+
+### When CI is red
+
+- **Look at `main` first:** `gh run list --branch main --workflow ci.yml --limit 3`. If the same job fails there, your PR didn't cause it and a re-run won't fix it. Say so in the PR, link the failing `main` run, and link the issue or PR that fixes it. If there is none, open the issue.
+- **When `main` is green again, merge it into your branch:** `git fetch origin && git merge origin/main`. Use a merge commit; never rebase or force-push. Resolve conflicts keeping both sides' intent, rerun the commands above, then push.
+- **`govulncheck` can go red with no code change**, when a new advisory is published. CI scans with the Go version on the `go` line of `app/go.mod`, so a newer Go on your machine hides standard-library advisories. Run it with `GOTOOLCHAIN` set as shown above. A standard-library advisory is fixed by raising the `go` line in `app/go.mod` to the patched release; a dependency advisory by bumping that module.
 
 ### Running locally
 

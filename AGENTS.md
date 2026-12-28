@@ -21,7 +21,7 @@ go vet ./...
 go build ./...
 go test ./...                                           # CI adds -coverprofile=coverage.out; no minimum
 go test -run '^$' -fuzz '^FuzzName$' -fuzztime 15s .     # if you touched code a fuzz target covers
-go run golang.org/x/vuln/cmd/govulncheck@latest ./...   # 0 reachable
+GOTOOLCHAIN=go$(sed -n 's/^go //p' go.mod) go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...   # as CI runs it; 0 reachable
 cd .. && shellcheck setup.sh cli/mc-world               # if you touched shell
 docker build ./app                                      # if you touched the build/Dockerfile
 ```
@@ -29,6 +29,23 @@ docker build ./app                                      # if you touched the bui
 On same-repo PRs into `main`, CI skips its Docker build because the
 `Publish image` workflow already builds the image. Treat a failed
 `Publish image` check as blocking.
+
+## When CI is red
+
+- **Look at `main` first:** `gh run list --branch main --workflow ci.yml --limit 3`.
+  If the same job fails there, your PR didn't cause it and a re-run won't fix
+  it. Say so in the PR, link the failing `main` run, and link the issue or PR
+  that fixes it. If there is none, open the issue.
+- **When `main` is green again, merge it into your branch:**
+  `git fetch origin && git merge origin/main`. Use a merge commit; never
+  rebase or force-push. Resolve conflicts keeping both sides' intent, rerun
+  the commands above, then push.
+- **`govulncheck` can go red with no code change**, when a new advisory is
+  published. CI scans with the Go version on the `go` line of `app/go.mod`,
+  so a newer Go on your machine hides standard-library advisories. Run it
+  with `GOTOOLCHAIN` set as shown above. A standard-library advisory is fixed
+  by raising the `go` line in `app/go.mod` to the patched release; a
+  dependency advisory by bumping that module.
 
 ## Things to get right (the common traps)
 
