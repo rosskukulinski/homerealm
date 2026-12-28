@@ -83,7 +83,8 @@ vars (such as `requester`).
 
 ## Testing conventions
 
-Tests live in `app/main_test.go` (fuzz targets in `app/fuzz_test.go`) and
+Tests live in `app/main_test.go` (fuzz targets in `app/fuzz_test.go`,
+`mc-world` CLI tests in `app/cli_test.go`) and
 **never run the real `docker`**, whether or not it's installed; `TestMain`
 blocks it for the whole suite. The
 `docker`/`docker compose` helpers are fire-and-forget (they log and move on),
