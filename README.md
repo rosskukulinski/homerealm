@@ -233,7 +233,8 @@ MC_PANEL_URL=http://homerealm mc-world stop skyblock
 ```
 
 The CLI inherits your device's Tailscale identity: run it from a tailnet
-machine (`MC_PANEL_URL=http://homerealm`) to create and manage worlds.
+machine (`MC_PANEL_URL=http://homerealm`) to create and manage worlds. It
+exits non-zero when a command fails, so scripts and cron jobs can check it.
 Against the LAN listener (the `127.0.0.1:8090` default) only `list` works —
 LAN requests are read-only.
 
